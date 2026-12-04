@@ -153,7 +153,19 @@ MACHINE_ARCH=$(uname -m)   # e.g. x86_64, aarch64
 LOCAL_HOSTNAME=$(hostname -f)
 LOCAL_IP=$(ip route get 1.1.1.1 | grep -oP 'src \K\S+')
 REAL_USER=${SUDO_USER:-$(logname 2>/dev/null)}
-USER_SUDO_USER_USERNAME=""
+# Keep the value from the config file (also used when resuming from provision_debug.conf); empty = ask
+USER_SUDO_USER_USERNAME=${USER_SUDO_USER_USERNAME:-}
+# Web app user and backup user, both without sudo (see "## users" below)
+USER_CREATE_APP_USER=${USER_CREATE_APP_USER:-}
+USER_APP_USERNAME=${USER_APP_USERNAME:-}
+USER_APP_ALLOW_SSH=${USER_APP_ALLOW_SSH:-}
+USER_CREATE_BACKUP_USER=${USER_CREATE_BACKUP_USER:-}
+USER_BACKUP_USERNAME=${USER_BACKUP_USERNAME:-}
+# Optional emergency admin for someone else (e.g. a client's fallback if you are unavailable)
+USER_CREATE_EMERGENCY_USER=${USER_CREATE_EMERGENCY_USER:-}
+USER_EMERGENCY_USERNAME=${USER_EMERGENCY_USERNAME:-}
+APP_USER_TRANSITION=n   # y = this run was started by the web app user: it keeps sudo and SSH until the next run
+RRSYNC_BIN=""
 CURRENT_TIMEZONE=$(timedatectl | awk '/Time zone:/ {print $3}')
 NEW_TIMEZONE=${NEW_TIMEZONE:-}
 NEW_HOSTNAME=${NEW_HOSTNAME:-}
@@ -401,6 +413,111 @@ setup_monit_password_expiry() {
     cp "$conf_src" /etc/monit/conf-available/password-expiry
     ln -sf /etc/monit/conf-available/password-expiry /etc/monit/conf-enabled/password-expiry
     echo "  [V] Monit password expiry check configured for user: $USER_SUDO_USER_USERNAME"
+}
+
+# Creates or updates a user that must NOT have sudo (web app user, backup user):
+#   - no password: '*' (not '!'), so SSH key logins still pass PAM where sshd allows the user
+#   - not in the sudo/admin/adm groups; the sudoers files this script wrote when the user was the admin are removed
+#   - no password ageing: there is no password, and an "expired" account would block cron and SSH key logins
+# A user that started this run keeps its sudo rights and password until the next run (no lockout mid-run).
+setup_nosudo_user() {   # setup_nosudo_user NAME HOME_MODE
+    local u="$1" mode="$2" g f rules
+    if ! id "$u" &>/dev/null; then
+        adduser --gecos "" --disabled-password "$u"
+        echo "  Created user $u"
+    else
+        echo "  User $u exists."
+    fi
+    if [[ "$u" == "$REAL_USER" ]]; then
+        echo "  [!] This run was started by '$u': its sudo rights and password are kept for now."
+        echo "      Afterwards log in as '$USER_SUDO_USER_USERNAME' in a NEW window, test 'sudo -v', then run this"
+        echo "      script again as '$USER_SUDO_USER_USERNAME' to take sudo and SSH away from '$u'."
+    else
+        for g in sudo admin adm; do
+            if id -nG "$u" | tr ' ' '\n' | grep -qx "$g"; then
+                gpasswd -d "$u" "$g" >/dev/null
+                echo "  Removed $u from group $g"
+            fi
+        done
+        for f in "/etc/sudoers.d/$u-timeout" "/etc/sudoers.d/$u-commands"; do
+            if [[ -e "$f" ]]; then
+                rm -f -- "$f"
+                echo "  Removed $f (written when $u was the admin user)"
+            fi
+        done
+        usermod -p '*' "$u"
+        rules=$( { sudo -l -U "$u" 2>/dev/null || true; } | sed -n '/may run the following/,$p' | tail -n +2)
+        if [[ -n "$rules" ]]; then
+            echo "  [!] $u still has sudo rules that this script did not write - check that they are intended:"
+            echo "$rules" | sed 's/^/      /'
+        fi
+    fi
+    chage --mindays 0 --maxdays -1 --inactive -1 --expiredate -1 "$u"
+    chmod "$mode" "/home/$u"
+}
+
+# The account git clients use for Forgejo over SSH: Forgejo's RUN_USER (the installer here creates 'git').
+# Forgejo uses the system OpenSSH, so this account must be in AllowUsers for git over SSH to work.
+forgejo_ssh_user() {
+    local u
+    u=$(sed -n 's/^[[:space:]]*RUN_USER[[:space:]]*=[[:space:]]*\([a-z_][a-z0-9_-]*\)[[:space:]]*$/\1/p' \
+          /etc/forgejo/app.ini 2>/dev/null | head -n 1)
+    echo "${u:-git}"
+}
+
+# Login alert: root gets an email when one of the accounts in /etc/notify-login.conf logs in over SSH.
+# Keep in sync with utils/migrate_users.sh.
+setup_login_alert() {   # setup_login_alert USER
+    local u="$1" src="$CONFIG_DIR/usr/local/sbin/notify-login" line="session optional pam_exec.so quiet /usr/local/sbin/notify-login"
+    if [[ ! -f "$src" || ! -f /etc/pam.d/sshd ]]; then
+        echo "  [!] notify-login or /etc/pam.d/sshd missing - no login alert for $u"
+        return 0
+    fi
+    install -o root -g root -m 755 "$src" /usr/local/sbin/notify-login
+    touch /etc/notify-login.conf && chmod 644 /etc/notify-login.conf
+    grep -qxF -- "$u" /etc/notify-login.conf || echo "$u" >> /etc/notify-login.conf
+    grep -qF "pam_exec.so quiet /usr/local/sbin/notify-login" /etc/pam.d/sshd || echo "$line" >> /etc/pam.d/sshd
+    echo "  Login alert: root gets an email whenever $u logs in over SSH"
+}
+
+# Emergency admin for someone else: sudo with its own password, its own SSH key, never locked by password
+# ageing (it may stay unused for years and must work when it is needed), and a login alert.
+# Never stripped by this script. Keep in sync with utils/migrate_users.sh.
+setup_emergency_user() {   # setup_emergency_user NAME
+    local u="$1"
+    if ! id "$u" &>/dev/null; then
+        adduser --gecos "" --disabled-password "$u"
+        echo "  Created emergency admin $u. Set its password (they need it for sudo; send it to them securely):"
+        passwd "$u"
+    else
+        echo "  Emergency admin $u exists."
+    fi
+    if [[ "$(passwd -S "$u" 2>/dev/null | awk '{print $2}')" != "P" ]]; then
+        echo "  [!] $u has no usable password, so it cannot use sudo. Set one: sudo passwd $u"
+    fi
+    id -nG "$u" | tr ' ' '\n' | grep -qx sudo || usermod -aG sudo "$u"
+    chage --mindays 0 --maxdays -1 --inactive -1 --expiredate -1 "$u"
+    chmod 750 "/home/$u"
+    install -d -o "$u" -g "$u" -m 700 "/home/$u/.ssh"
+    if [[ ! -s "/home/$u/.ssh/authorized_keys" ]]; then
+        echo "  [!] $u has no SSH key yet: put theirs in /home/$u/.ssh/authorized_keys (owner $u, mode 600)"
+    fi
+    setup_login_alert "$u"
+}
+
+# Finds rrsync (restricted rsync for SSH keys), installing it from the rsync docs when only those have it.
+# Prints its path, or nothing when it is not available.
+find_rrsync() {
+    local f
+    if command -v rrsync >/dev/null 2>&1; then command -v rrsync; return 0; fi
+    for f in /usr/share/doc/rsync/scripts/rrsync /usr/share/doc/rsync/scripts/rrsync.gz; do
+        [[ -f "$f" ]] || continue
+        if [[ "$f" == *.gz ]]; then gzip -dc -- "$f" > /usr/local/bin/rrsync; else cp -- "$f" /usr/local/bin/rrsync; fi
+        chown root:root /usr/local/bin/rrsync
+        chmod 755 /usr/local/bin/rrsync
+        echo /usr/local/bin/rrsync
+        return 0
+    done
 }
 
 mysql_root() {
@@ -904,6 +1021,63 @@ if [[ -z "$USER_SUDO_USER_USERNAME" ]]; then
     # Final Check
     echo "  [!] Error: We need a sudo user to complete the setup."
     die
+fi
+
+## web app user and backup user (both without sudo)
+# Defaults from the admin name: admin 'name-root' -> 'name' and 'name-backup'; otherwise 'admin-app' and 'admin-backup'
+valid_new_username() { [[ "$1" =~ ^[a-z_][a-z0-9_-]{3,31}$ && "$1" != "root" ]]; }
+USER_NAME_BASE="${USER_SUDO_USER_USERNAME%-root}"
+if [[ "$USER_NAME_BASE" == "$USER_SUDO_USER_USERNAME" ]]; then APP_USER_DEFAULT="$USER_NAME_BASE-app"; else APP_USER_DEFAULT="$USER_NAME_BASE"; fi
+prompt_if_unset USER_CREATE_APP_USER "Create a separate user that runs the web apps and daemons, without sudo? (y/n)" n "y"
+if [[ "$USER_CREATE_APP_USER" =~ ^[Yy]$ ]]; then
+    while true; do
+        prompt_if_unset USER_APP_USERNAME "  Web app user name" n "$APP_USER_DEFAULT"
+        if valid_new_username "$USER_APP_USERNAME" && [[ "$USER_APP_USERNAME" != "$USER_SUDO_USER_USERNAME" ]]; then
+            break
+        fi
+        echo "  User name must be 4-32 characters (a-z 0-9 _ -) and differ from the admin user."
+        USER_APP_USERNAME=""
+    done
+    prompt_if_unset USER_APP_ALLOW_SSH "  Allow SSH login for '$USER_APP_USERNAME'? (n = the admin uses 'sudo -iu $USER_APP_USERNAME') (y/n)" n "n"
+else
+    USER_APP_USERNAME=""
+    USER_APP_ALLOW_SSH=n
+fi
+prompt_if_unset USER_CREATE_BACKUP_USER "Create a backup user without sudo (backup machines log in with read-only rsync)? (y/n)" n "y"
+if [[ "$USER_CREATE_BACKUP_USER" =~ ^[Yy]$ ]]; then
+    while true; do
+        prompt_if_unset USER_BACKUP_USERNAME "  Backup user name" n "$USER_NAME_BASE-backup"
+        if valid_new_username "$USER_BACKUP_USERNAME" && [[ "$USER_BACKUP_USERNAME" != "$USER_SUDO_USER_USERNAME" \
+              && "$USER_BACKUP_USERNAME" != "$USER_APP_USERNAME" ]]; then
+            break
+        fi
+        echo "  User name must be 4-32 characters (a-z 0-9 _ -) and differ from the admin and web app users."
+        USER_BACKUP_USERNAME=""
+    done
+    if [[ "$USER_BACKUP_USERNAME" == "$REAL_USER" ]]; then
+        echo "  [!] Error: run this script as the admin user '$USER_SUDO_USER_USERNAME', not as the backup user."
+        die
+    fi
+else
+    USER_BACKUP_USERNAME=""
+fi
+prompt_if_unset USER_CREATE_EMERGENCY_USER "Add an emergency admin for someone else (sudo, own key, login alert)? (y/n)" n "n"
+if [[ "$USER_CREATE_EMERGENCY_USER" =~ ^[Yy]$ ]]; then
+    while true; do
+        prompt_if_unset USER_EMERGENCY_USERNAME "  Emergency admin user name" n
+        if valid_new_username "$USER_EMERGENCY_USERNAME" && [[ "$USER_EMERGENCY_USERNAME" != "$USER_SUDO_USER_USERNAME" \
+              && "$USER_EMERGENCY_USERNAME" != "$USER_APP_USERNAME" && "$USER_EMERGENCY_USERNAME" != "$USER_BACKUP_USERNAME" ]]; then
+            break
+        fi
+        echo "  User name must be 4-32 characters (a-z 0-9 _ -) and differ from the other users."
+        USER_EMERGENCY_USERNAME=""
+    done
+else
+    USER_EMERGENCY_USERNAME=""
+fi
+# Started by the web app user (e.g. the former single admin account): it keeps sudo and SSH for this run
+if [[ -n "$USER_APP_USERNAME" && "$USER_APP_USERNAME" == "$REAL_USER" ]]; then
+    APP_USER_TRANSITION=y
 fi
 
 ## LVM
@@ -1935,6 +2109,12 @@ if [[ "$USER_CREATE_SUDO_USER" =~ ^[Yy]$ ]]; then
 else
   echo "  existing username          : $USER_SUDO_USER_USERNAME"
 fi
+echo "Web app user (no sudo)       : ${USER_APP_USERNAME:-none}${USER_APP_USERNAME:+  (SSH login: $USER_APP_ALLOW_SSH)}"
+echo "Backup user (no sudo)        : ${USER_BACKUP_USERNAME:-none}${USER_BACKUP_USERNAME:+  (SSH: read-only rsync only)}"
+echo "Emergency admin              : ${USER_EMERGENCY_USERNAME:-none}${USER_EMERGENCY_USERNAME:+  (sudo, never locked by password ageing, login alert)}"
+if [[ "$APP_USER_TRANSITION" == "y" ]]; then
+  echo "  [!] This run was started by '$USER_APP_USERNAME': it keeps sudo and SSH until you run this again as '$USER_SUDO_USER_USERNAME'."
+fi
 echo "Change hostname?             : $CHANGE_HOSTNAME"
 if [[ "$CHANGE_HOSTNAME" =~ ^[Yy]$ ]]; then
   echo "  Current hostname           : $ORIGINAL_HOSTNAME"
@@ -2296,6 +2476,39 @@ if [[ -n "$USER_SUDO_USER_USERNAME" ]]; then
     echo "  Setting home folder permissions for user $USER_SUDO_USER_USERNAME to 750"
     chmod 750 /home/$USER_SUDO_USER_USERNAME
 fi
+if [[ -n "$USER_APP_USERNAME" ]]; then
+    echo "  Web app user (no sudo): $USER_APP_USERNAME"
+    setup_nosudo_user "$USER_APP_USERNAME" 750
+fi
+if [[ -n "$USER_BACKUP_USERNAME" ]]; then
+    echo "  Backup user (no sudo): $USER_BACKUP_USERNAME"
+    setup_nosudo_user "$USER_BACKUP_USERNAME" 700
+    install -d -o "$USER_BACKUP_USERNAME" -g "$USER_BACKUP_USERNAME" -m 700 "/home/$USER_BACKUP_USERNAME/.ssh"
+fi
+if [[ -n "$USER_EMERGENCY_USERNAME" ]]; then
+    echo "  Emergency admin: $USER_EMERGENCY_USERNAME"
+    setup_emergency_user "$USER_EMERGENCY_USERNAME"
+fi
+if [[ -n "$USER_APP_USERNAME" && -n "$USER_BACKUP_USERNAME" ]]; then
+    # The backup user reads web app folders through ACLs (grant-backup-read), never through the web app group
+    command -v setfacl >/dev/null 2>&1 || apt_install acl || true
+    if command -v setfacl >/dev/null 2>&1 && [[ -f "$CONFIG_DIR/usr/local/sbin/grant-backup-read" ]]; then
+        install -o root -g root -m 755 "$CONFIG_DIR/usr/local/sbin/grant-backup-read" /usr/local/sbin/grant-backup-read
+        sed -i "s|%%USER_APP_USERNAME%%|$USER_APP_USERNAME|g; s|%%USER_BACKUP_USERNAME%%|$USER_BACKUP_USERNAME|g" \
+            /usr/local/sbin/grant-backup-read
+        setfacl -m "u:$USER_BACKUP_USERNAME:x" "/home/$USER_APP_USERNAME"   # pass through only, no listing
+        echo "  Installed /usr/local/sbin/grant-backup-read (run it once per web app folder)"
+        # Hourly re-apply, so files created later are readable too (no default ACLs: they would override umask)
+        if [[ -f "$CONFIG_DIR/etc/systemd/system/grant-backup-read.timer" ]]; then
+            install -o root -g root -m 644 "$CONFIG_DIR/etc/systemd/system/grant-backup-read.service" \
+                "$CONFIG_DIR/etc/systemd/system/grant-backup-read.timer" /etc/systemd/system/
+            systemctl daemon-reload || true
+            systemctl enable --now grant-backup-read.timer || echo "  [!] Could not enable grant-backup-read.timer"
+        fi
+    else
+        echo "  [!] setfacl or grant-backup-read missing: the backup user cannot read the web app folders yet"
+    fi
+fi
 
 echo ""
 echo "--- 5. Configure LVM disks ---"
@@ -2582,7 +2795,43 @@ if [[ "$INSTALL_SSH" =~ ^[Yy]$ ]]; then
         echo "  Hardening ssh..."
         # Build AllowUsers value before the heredoc for clarity
         SSH_ALLOW_USERS="$USER_SUDO_USER_USERNAME"
-        [[ "$INSTALL_FORGEJO" =~ ^[Yy]$ || "$ISINSTALLED_FORGEJO" == "y" ]] && SSH_ALLOW_USERS="$SSH_ALLOW_USERS forgejo"
+        # git over SSH: Forgejo's own account (RUN_USER, normally 'git')
+        [[ "$INSTALL_FORGEJO" =~ ^[Yy]$ || "$ISINSTALLED_FORGEJO" == "y" ]] && SSH_ALLOW_USERS="$SSH_ALLOW_USERS $(forgejo_ssh_user)"
+        [[ -n "$USER_EMERGENCY_USERNAME" ]] && SSH_ALLOW_USERS="$SSH_ALLOW_USERS $USER_EMERGENCY_USERNAME"
+        # Web app user: only when asked for, or while this run is started by it (no lockout mid-run)
+        if [[ -n "$USER_APP_USERNAME" ]] && [[ "$USER_APP_ALLOW_SSH" =~ ^[Yy]$ || "$APP_USER_TRANSITION" == "y" ]]; then
+            SSH_ALLOW_USERS="$SSH_ALLOW_USERS $USER_APP_USERNAME"
+        fi
+        # Backup user: only together with a drop-in that limits it to read-only rsync (fail closed without rrsync)
+        SSH_BACKUP_CONF=""
+        if [[ -n "$USER_BACKUP_USERNAME" ]]; then
+            command -v rsync >/dev/null 2>&1 || apt_install rsync || true
+            RRSYNC_BIN=$(find_rrsync)
+            if [[ -n "$RRSYNC_BIN" ]]; then
+                SSH_ALLOW_USERS="$SSH_ALLOW_USERS $USER_BACKUP_USERNAME"
+                SSH_BACKUP_CONF="/etc/ssh/sshd_config.d/90-$USER_BACKUP_USERNAME-readonly.conf"
+            else
+                echo "  [!] rrsync not found: '$USER_BACKUP_USERNAME' is NOT allowed to log in over SSH (backup machines cannot pull)."
+            fi
+        fi
+
+        # A drop-in written for a previous admin user (e.g. when the admin changes from 'name' to 'name-root') would
+        # still be read, and sshd uses the first value it finds - its AllowUsers could lock the new admin out.
+        # Move it aside (sshd only reads *.conf); it is put back if the new config fails 'sshd -t'.
+        SSH_OLD_HARDENED=()
+        mapfile -t SSH_OLD_HARDENED < <(find /etc/ssh/sshd_config.d -maxdepth 1 -type f -name '*-hardened.conf' \
+                                         ! -path "$SSH_HARDENED_CONF" | sort)
+        if [[ ${#SSH_OLD_HARDENED[@]} -gt 1 ]]; then
+            echo "  [!] ERROR: more than one other *-hardened.conf drop-in - merge them by hand first:"
+            printf '      %s\n' "${SSH_OLD_HARDENED[@]}"
+            die
+        fi
+        SSH_OLD_HARDENED_MOVED=""
+        if [[ ${#SSH_OLD_HARDENED[@]} -eq 1 ]]; then
+            SSH_OLD_HARDENED_MOVED="${SSH_OLD_HARDENED[0]}.replaced-$(date +%F_%H%M%S)"
+            mv -- "${SSH_OLD_HARDENED[0]}" "$SSH_OLD_HARDENED_MOVED"
+            echo "  Moved the previous drop-in aside: $SSH_OLD_HARDENED_MOVED"
+        fi
 
         # Keep these settings in sync with ssh_managed_block() in utils/update_server_config.sh,
         # which re-applies them on existing servers.
@@ -2611,9 +2860,34 @@ IgnoreRhosts yes
 AuthenticationMethods publickey
 PrintMotd yes
 EOF
+        # Backup user: read-only rsync whatever its authorized_keys say (ForceCommand wins over command="...").
+        # A separate drop-in, because later steps append global settings to $SSH_HARDENED_CONF and a Match block
+        # there would capture them.
+        if [[ -n "$SSH_BACKUP_CONF" ]]; then
+            cat <<EOF > "$SSH_BACKUP_CONF"
+# Managed by ubuntu_provision.sh: '$USER_BACKUP_USERNAME' may only use read-only rsync, whatever its
+# authorized_keys say. It can read only what '$USER_BACKUP_USERNAME' itself may read.
+# Backup machines pull with e.g.:  rsync -a $USER_BACKUP_USERNAME@<this server>:/var/backups/<site>/ <target>/
+Match User $USER_BACKUP_USERNAME
+    ForceCommand $RRSYNC_BIN -ro /
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTTY no
+    PermitTunnel no
+EOF
+            chmod 600 "$SSH_BACKUP_CONF"
+        fi
+
         # Test before restarting: a restart with a broken config stops sshd and blocks every new login.
         if ! sshd -t; then
             echo "  [!] ERROR: sshd -t rejects the SSH config ($SSH_HARDENED_CONF). sshd was NOT restarted."
+            if [[ -n "$SSH_OLD_HARDENED_MOVED" ]]; then
+                rm -f -- "$SSH_HARDENED_CONF"
+                [[ -n "$SSH_BACKUP_CONF" ]] && rm -f -- "$SSH_BACKUP_CONF"
+                mv -- "$SSH_OLD_HARDENED_MOVED" "${SSH_OLD_HARDENED[0]}"
+                echo "  Restored ${SSH_OLD_HARDENED[0]}."
+            fi
             die
         fi
         # sshd is an alias to ssh
@@ -2670,8 +2944,13 @@ if [[ "$TUNE_SYSTEM" =~ ^[Yy]$ ]]; then
     echo ""
     echo "--- 14. Override sudo settings ---"
     echo "Defaults timestamp_timeout=60" > /etc/sudoers.d/$USER_SUDO_USER_USERNAME-timeout
-    echo "  Adding /usr/bin/apt-get update, /usr/bin/apt-get upgrade, /usr/bin/systemctl, /home/$USER_SUDO_USER_USERNAME/ubuntu_health_check.sh to new sudoers file: /etc/sudoers.d/$USER_SUDO_USER_USERNAME-commands"
-    echo "$USER_SUDO_USER_USERNAME ALL=(ALL) NOPASSWD:/usr/bin/apt-get update, /usr/bin/apt-get upgrade, /usr/bin/systemctl, /home/$USER_SUDO_USER_USERNAME/ubuntu_health_check.sh" > /etc/sudoers.d/$USER_SUDO_USER_USERNAME-commands
+    # Without a password only commands that cannot be turned into a root shell:
+    #   - not systemctl: 'systemctl edit', a unit that runs anything, or the pager of 'systemctl status'
+    #   - not 'apt-get upgrade': dpkg's question about a changed config file offers 'Z' (start a root shell)
+    #   - not the health check: nothing that runs a whole script as root
+    # 'apt-get update' with exactly that argument has no prompts. Keep in sync with utils/migrate_users.sh.
+    echo "  Adding /usr/bin/apt-get update to new sudoers file: /etc/sudoers.d/$USER_SUDO_USER_USERNAME-commands"
+    echo "$USER_SUDO_USER_USERNAME ALL=(ALL) NOPASSWD:/usr/bin/apt-get update" > /etc/sudoers.d/$USER_SUDO_USER_USERNAME-commands
     # Protect sudoers files
     chmod 440 /etc/sudoers.d/*
     # verify sudoers syntax is valid
@@ -2975,7 +3254,11 @@ EOF
     sed -i 's/^PASS_MIN_DAYS.*/PASS_MIN_DAYS   1/'   /etc/login.defs
     sed -i 's/^PASS_WARN_AGE.*/PASS_WARN_AGE   14/'  /etc/login.defs
     # Apply max age to existing non-system accounts
+    # (not the web app and backup users: they have no password, and expiry would block cron and SSH key logins;
+    #  not the emergency admin: it may stay unused for years and must not be locked when it is needed)
     awk -F: '($3 >= 1000 && $1 != "nobody") {print $1}' /etc/passwd | while read -r USER_ACCOUNT; do
+        [[ "$USER_ACCOUNT" == "$USER_APP_USERNAME" || "$USER_ACCOUNT" == "$USER_BACKUP_USERNAME" \
+              || "$USER_ACCOUNT" == "$USER_EMERGENCY_USERNAME" ]] && continue
         chage --maxdays 365 --mindays 1 --warndays 14 "$USER_ACCOUNT" 2>/dev/null || true
     done
 
@@ -2984,6 +3267,8 @@ EOF
     useradd -D -f 30
     # Apply to existing non-system accounts
     awk -F: '($3 >= 1000 && $1 != "nobody") {print $1}' /etc/passwd | while read -r USER_ACCOUNT; do
+        [[ "$USER_ACCOUNT" == "$USER_APP_USERNAME" || "$USER_ACCOUNT" == "$USER_BACKUP_USERNAME" \
+              || "$USER_ACCOUNT" == "$USER_EMERGENCY_USERNAME" ]] && continue
         chage --inactive 30 "$USER_ACCOUNT" 2>/dev/null || true
     done
 
@@ -3043,10 +3328,13 @@ EOF
     echo "  [CIS] Creating /etc/cron.allow and /etc/at.allow (restrict to root only) ..."
     echo "root" > /etc/cron.allow
     [[ -n "$USER_SUDO_USER_USERNAME" ]] && echo "$USER_SUDO_USER_USERNAME" >> /etc/cron.allow
+    # web app user: for its own cron jobs. The backup user is not added: backups run from systemd timers.
+    [[ -n "$USER_APP_USERNAME" ]] && echo "$USER_APP_USERNAME" >> /etc/cron.allow
     chmod 644 /etc/cron.allow
     chown root:root /etc/cron.allow
     echo "root" > /etc/at.allow
     [[ -n "$USER_SUDO_USER_USERNAME" ]] && echo "$USER_SUDO_USER_USERNAME" >> /etc/at.allow
+    [[ -n "$USER_APP_USERNAME" ]] && echo "$USER_APP_USERNAME" >> /etc/at.allow
     chmod 644 /etc/at.allow
     chown root:root /etc/at.allow
     rm -f /etc/cron.deny /etc/at.deny 2>/dev/null || true
@@ -3097,13 +3385,14 @@ EOF
         echo "KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group14-sha256,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521" \
         >> "$SSH_HARDENED_CONF"
 
-    # Suppress SSH banner for Forgejo git user — banner text corrupts the git protocol
+    # Suppress SSH banner for Forgejo's git account (RUN_USER, normally 'git') — banner text corrupts the git protocol
     if [[ "$INSTALL_FORGEJO" =~ ^[Yy]$ || "$ISINSTALLED_FORGEJO" == "y" ]]; then
-        if ! grep -q 'Match User forgejo' "$SSH_HARDENED_CONF"; then
-            printf '\nMatch User forgejo\n    Banner none\n' >> "$SSH_HARDENED_CONF"
-            echo "  [+] Added Banner none for forgejo user"
+        FORGEJO_SSH_USER=$(forgejo_ssh_user)
+        if ! grep -qx "Match User $FORGEJO_SSH_USER" "$SSH_HARDENED_CONF"; then
+            printf '\nMatch User %s\n    Banner none\n' "$FORGEJO_SSH_USER" >> "$SSH_HARDENED_CONF"
+            echo "  [+] Added Banner none for $FORGEJO_SSH_USER (Forgejo)"
         else
-            echo "  [=] Banner none for forgejo already present"
+            echo "  [=] Banner none for $FORGEJO_SSH_USER (Forgejo) already present"
         fi
     fi
 
@@ -3490,7 +3779,8 @@ if [[ "$INSTALL_NGINX" =~ ^[Yy]$ ]]; then
     wait_for_apt
     # apache2-utils needed for htpasswd utility
     apt_install nginx apache2-utils || true
-    usermod -a -G $USER_SUDO_USER_USERNAME www-data
+    # nginx reads the web apps' static files and sockets through the group of the user that owns them
+    usermod -a -G "${USER_APP_USERNAME:-$USER_SUDO_USER_USERNAME}" www-data
     systemctl enable --now nginx || true
 
     # log version and installed modules
@@ -5038,6 +5328,9 @@ EOF
         HOSTNAME=$(hostname)
         echo "root@${HOSTNAME}    $POSTFIX_FROM_ADDRESS" > /etc/postfix/generic
         echo "${USER_SUDO_USER_USERNAME}@${HOSTNAME}    $POSTFIX_FROM_ADDRESS" >> /etc/postfix/generic
+        [[ -n "$USER_APP_USERNAME" ]]    && echo "${USER_APP_USERNAME}@${HOSTNAME}    $POSTFIX_FROM_ADDRESS" >> /etc/postfix/generic
+        [[ -n "$USER_BACKUP_USERNAME" ]] && echo "${USER_BACKUP_USERNAME}@${HOSTNAME}    $POSTFIX_FROM_ADDRESS" >> /etc/postfix/generic
+        [[ -n "$USER_EMERGENCY_USERNAME" ]] && echo "${USER_EMERGENCY_USERNAME}@${HOSTNAME}    $POSTFIX_FROM_ADDRESS" >> /etc/postfix/generic
         chmod 644 /etc/postfix/generic
         postmap /etc/postfix/generic
 
@@ -6122,7 +6415,8 @@ echo ""
 echo "--- 50. Generating Health Check Script ---"
 
 if [[ "$CREATE_HEALTHSCRIPT" =~ ^[Yy]$ ]]; then
-    HEALTH_CHECK_SCRIPT="/home/$USER_SUDO_USER_USERNAME/ubuntu_health_check.sh"
+    # Root-owned, outside the admin's home: it runs as root (sudo), so only root may change it
+    HEALTH_CHECK_SCRIPT="/usr/local/sbin/ubuntu_health_check.sh"
     # We start the file with the header and basic checks.
     # use 'EOF' to tell bash not to expand variables (e.g. 1, 2, GREEN)
     cat <<'EOF' > $HEALTH_CHECK_SCRIPT
@@ -7220,8 +7514,14 @@ echo ""
 EOF
     echo "  Script $HEALTH_CHECK_SCRIPT created"
 
-    chown $USER_SUDO_USER_USERNAME:$USER_SUDO_USER_USERNAME $HEALTH_CHECK_SCRIPT
-    chmod +x $HEALTH_CHECK_SCRIPT
+    chown root:root "$HEALTH_CHECK_SCRIPT"
+    chmod 755 "$HEALTH_CHECK_SCRIPT"
+    # Earlier versions wrote it to the admin's home, editable by the admin (and allowed without a password)
+    OLD_HEALTH_CHECK="/home/$USER_SUDO_USER_USERNAME/ubuntu_health_check.sh"
+    if [[ -f "$OLD_HEALTH_CHECK" && ! -L "$OLD_HEALTH_CHECK" ]]; then
+        rm -f -- "$OLD_HEALTH_CHECK"
+        echo "  Removed the old copy $OLD_HEALTH_CHECK (now: sudo ubuntu_health_check.sh)"
+    fi
 
     echo "  Running $HEALTH_CHECK_SCRIPT ..."
     echo ""
@@ -7307,6 +7607,22 @@ fi
 echo ""
 if [[ "$INSTALL_SSH" =~ ^[Yy]$ ]]; then
     echo "ACTION REQUIRED: Test SSH login in a NEW window before closing this one or you may be locked out."
+fi
+if [[ "$APP_USER_TRANSITION" == "y" ]]; then
+    echo "ACTION REQUIRED: '$USER_APP_USERNAME' still has sudo and SSH. Log in as '$USER_SUDO_USER_USERNAME' in a NEW window,"
+    echo "                 test 'sudo -v', then run this script again as '$USER_SUDO_USER_USERNAME' to remove them."
+fi
+if [[ -n "$USER_EMERGENCY_USERNAME" ]]; then
+    echo "Emergency admin '$USER_EMERGENCY_USERNAME': give them its password through a secure channel, put their SSH key in"
+    echo "  /home/$USER_EMERGENCY_USERNAME/.ssh/authorized_keys, and ask them to test a login. Each login emails root."
+fi
+if [[ -n "$USER_BACKUP_USERNAME" ]]; then
+    echo "Backup machines: add each one's public key to /home/$USER_BACKUP_USERNAME/.ssh/authorized_keys, e.g."
+    echo "    from=\"<backup machine IP>\",restrict ssh-ed25519 AAAA... <machine name>"
+    echo "  sshd only allows read-only rsync for '$USER_BACKUP_USERNAME' (${SSH_BACKUP_CONF:-not set up: rrsync missing or SSH not installed})."
+    if [[ -n "$USER_APP_USERNAME" ]]; then
+        echo "  Give it read access to each web app folder:  sudo grant-backup-read /home/$USER_APP_USERNAME/<app folder>"
+    fi
 fi
 
 if [[ "$TUNE_SYSTEM" =~ ^[Yy]$ ]]; then

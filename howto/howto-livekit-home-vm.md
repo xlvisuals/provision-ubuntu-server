@@ -213,7 +213,7 @@ systemctl status livekit
 curl -s http://127.0.0.1:7880/                                                    # OK
 curl -s -o /dev/null -w '%{http_code}\n' https://livekit.home.arpa/              # 200 (from a client with the CA)
 openssl s_client -connect turn.home.arpa:443 -servername turn.home.arpa </dev/null | head -5
-sudo bash ~/ubuntu_health_check.sh    # written to the sudo user's home by the script
+sudo ubuntu_health_check.sh    # /usr/local/sbin, written by the provisioning script
 ```
 
 Test a call with two browsers on different machines. To check TURN/TLS, block outgoing UDP on one of them (e.g. in

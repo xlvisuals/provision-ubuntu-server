@@ -38,6 +38,36 @@ Provision configuration files allow the fast and automated setup of different se
 
 ---
 
+## Users
+
+The script works with three accounts, ideally with the same names on every server:
+
+| Account | Example | Purpose | sudo | SSH login |
+|---|---|---|---|---|
+| Admin | `example-root` | Setup and maintenance | yes | yes (key only) |
+| Web app user | `example` | Owns `/home/example/<app>`, runs the web apps and daemons (systemd units with `User=example`) | no | only with `USER_APP_ALLOW_SSH=y`; otherwise `sudo -iu example` |
+| Backup user | `example-backup` | Runs the backup jobs and owns `/var/backups/<site>`; backup machines log in as it | no | read-only rsync only, enforced by sshd |
+| Emergency admin (optional) | `client` | Someone else's fallback access if you are unavailable (e.g. the client's) | yes, with its own password | yes (key only); root gets an email at every login |
+
+- **No passwords and no password ageing** for the web app and backup users. They have no password (`*`), so an "expired" password would only block their cron jobs and SSH key logins.
+- **Backup user over SSH:** sshd forces `rrsync -ro /` for it (`/etc/ssh/sshd_config.d/90-<backup user>-readonly.conf`), whatever its `authorized_keys` say. A backup machine can read what the backup user can read, and nothing else; it can't change or delete anything. Add each backup machine's key as `from="<IP>",restrict ssh-ed25519 AAAA... <machine>`.
+- **Reading the web apps:** run `sudo grant-backup-read /home/example/<app folder>` once per app. The backup user may then read exactly what the web app user's group may read: through ACLs, not group membership (the apps' files are often group-writable). Private files (no group read) stay private and are listed. No default ACLs are used, because they make Linux ignore the umask of whatever creates a file. Instead `grant-backup-read.timer` re-applies the rule to new files every hour.
+- **Emergency admin:** its own password and SSH key, so it can be removed without touching your access. It is exempt from password ageing: an account that stays unused for years must not be locked when it is needed. Each SSH login emails root (`/usr/local/sbin/notify-login`, called by PAM for the accounts in `/etc/notify-login.conf`). Set it with `USER_EMERGENCY_USERNAME`, or `--emergency NAME` for `utils/migrate_users.sh`.
+- **Service users stay as they are:** `git` (Forgejo), `grafana`, `mysql` and the others. Backup jobs for SQLite databases (Forgejo, Grafana) run as those users and write into a folder the backup user may read.
+
+**Moving an existing server from one shared account** (e.g. `example` with sudo) to this model: use `utils/migrate_users.sh`. It changes only the users, sudo, SSH and the few settings tied to the old account; nothing is installed or reconfigured.
+
+1. **Run it as the old account:** `sudo ./utils/migrate_users.sh --admin example-root --app example --backup example-backup` (add `--emergency client` for an emergency admin). It creates the admin (asks for its password; offers to let the old account's SSH keys log in as the admin) and the backup user, and updates sshd. `example` keeps sudo and SSH for this run, so you can't lock yourself out.
+2. **Test the admin:** log in as `example-root` in a new window and run `sudo -v`.
+3. **Run it again as `example-root`.**
+   - `example` loses sudo, the `adm` group, its password and, unless `--app-ssh`, its SSH login.
+   - The sudoers files once written for it are removed, and any other sudo rules it still has are listed.
+   - The old `01-example-hardened.conf` drop-in is replaced by `01-example-root-hardened.conf`, with `AllowUsers` updated (Forgejo's `git` account included).
+   - The health check moves to `/usr/local/sbin`.
+   - This step only happens once the admin has sudo, a password and an SSH key sshd accepts.
+
+Every file it changes is backed up to `/root/config-backup/migrate_users_<time>/`. Running `ubuntu_provision.sh` twice the same way (first as `example`, then as `example-root`) does the same, together with everything else the provisioner manages.
+
 ## Example Run
 
 Below is a typical interactive session showing all prompts for a full installation. Values shown are examples — your defaults will vary based on detected system state and previously installed services.
@@ -45,7 +75,12 @@ Below is a typical interactive session showing all prompts for a full installati
 ```
 Configure installation options:
 Would you like to add a new sudo user? (y/n) : n
-Use current user 'example'? (y/n) : y
+Use current user 'example-root'? (y/n) : y
+Create a separate user that runs the web apps and daemons, without sudo? (y/n) [y]: y
+  Web app user name [example]: example
+  Allow SSH login for 'example'? (n = the admin uses 'sudo -iu example') (y/n) [n]: n
+Create a backup user without sudo (backup machines log in with read-only rsync)? (y/n) [y]: y
+  Backup user name [example-backup]: example-backup
 Would you like to configure LVM disks? (y/n) : y
   LVM detected, but no free space remains in Volume Group. Skipping.
 Would you like to configure swap space? (y/n) : y
@@ -193,11 +228,12 @@ A timestamped log is written automatically to `/var/log/ubuntu_provision_<date>.
 | LVM | Optionally resize LVM root volume to a target size or 100% of the volume group |
 | Swap | Creates a configurable swap file if none exists |
 | User | Creates a new sudo user or configures an existing one; sets up SSH key access |
+| Web app and backup users | Two users without sudo or password: one runs the web apps and daemons (nginx's `www-data` joins its group; SSH login only if asked for), one makes the backups and is the account backup machines log in as. See [Users](#users) |
 | Uninstall | Removes unneeded packages (`modemmanager`, `snapd`, `bluetooth`, `apport`, etc.) |
 | Updates | Full system upgrade via `apt-get full-upgrade` |
 | UFW Firewall | Default deny inbound, allow outbound; opens ports 22, 80, 443 as appropriate |
-| SSH Hardening | Key-only authentication, no root login, restricted `AllowUsers`, `MaxAuthTries 3` |
-| Sudo | 60-minute `timestamp_timeout`; NOPASSWD for `apt-get`, `systemctl`, `reboot`, and the health check script |
+| SSH Hardening | Key-only authentication, no root login, restricted `AllowUsers`, `MaxAuthTries 3`; the backup user may only run read-only rsync (`90-<backup user>-readonly.conf`) |
+| Sudo | 60-minute `timestamp_timeout`; NOPASSWD only for `apt-get update`. Everything else asks for the password, including `systemctl` and `apt-get upgrade` (both can open a root shell: `systemctl edit` or its pager; dpkg's config-file question offers a shell) and the health check |
 | Update Timers | Unattended-upgrades scheduled at prompted UTC hours (apt update runs twice daily, 12 hours apart) |
 | File Limits | `nofile` and `nproc` raised via a drop-in in `limits.d` |
 | Kernel Tuning | `sysctl` hardening — swap tuning, ICMP redirect blocking, IP spoofing prevention, kernel pointer/dmesg restrictions |
@@ -291,7 +327,10 @@ A timestamped log is written automatically to `/var/log/ubuntu_provision_<date>.
 | `ubuntu_backup_config.sh` | Backs up all service configurations to a timestamped tarball |
 | `ubuntu_clone_server.sh`, `ubuntu_clone_server.conf` | Clones a gunicorn/nginx web app, its MySQL schema and its cron jobs from another server over SSH; the `.conf` is a sample of its saved answers |
 | `usr/local/sbin/held-package-updates`, `usr/local/sbin/upgrade-held-packages` | Mail the admin when a held package has an update; upgrade held packages and restore the hold (installed to `/usr/local/sbin`) |
+| `usr/local/sbin/grant-backup-read`, `etc/systemd/system/grant-backup-read.{service,timer}` | Let the backup user read what the web app user's group can read in the web app folders, through ACLs; re-applied hourly. Installed when both a web app user and a backup user are set up; see [Users](#users) |
 | `usr/local/sbin/reboot-required-check` | Exit 1 and say why when the server needs a reboot (flag, newer installed kernel, needrestart). Used by the Monit `reboot-required` check and `upgrade-held-packages` (installed to `/usr/local/sbin`) |
+| `usr/local/sbin/notify-login` | Emails root when an account listed in `/etc/notify-login.conf` logs in over SSH (PAM `pam_exec`); installed for the emergency admin |
+| `utils/migrate_users.sh` | Moves an existing server from one shared sudo account to the admin / web app user / backup user setup, in two runs that cannot lock you out; see [Users](#users) |
 | `utils/update_server_config.sh` | Safely re-applies the SSH hardening and the automatic-update settings on an existing server: backup, diff, test, rollback (see [Updating settings on existing servers](#updating-settings-on-existing-servers)) |
 | `utils/wazuh_server_tune.sh` | Tunes a Wazuh server (indexer heap, shards, alert retention, read-only health user); called by the provisioning script, also usable on an existing server |
 | `etc/` | Service configuration templates with `%%PLACEHOLDER%%` variables |
@@ -355,10 +394,25 @@ FORGEJO_FALLBACK_PORT=3030
 # INSTALL_DEFAULT=n
 # INSTALL_POSTFIX=y
 
-# User
+# Users. Three accounts, the same names on every server:
+#   admin (sudo)      setup and maintenance, e.g. example-root
+#   web app user      owns the web app folders, runs the apps and daemons; no sudo, no password, e.g. example
+#   backup user       makes the backups; backup machines log in as it, sshd allows it read-only rsync only;
+#                     no sudo, no password, e.g. example-backup
+# Defaults for the two others come from the admin name: 'example-root' -> 'example' and 'example-backup'.
 USER_CREATE_SUDO_USER=y
 USER_USE_CURRENT_USERNAME=n
-USER_SUDO_USER_USERNAME=example
+USER_SUDO_USER_USERNAME=example-root
+USER_CREATE_APP_USER=y
+USER_APP_USERNAME=example
+# n = no SSH login; the admin uses 'sudo -iu example'
+USER_APP_ALLOW_SSH=n
+USER_CREATE_BACKUP_USER=y
+USER_BACKUP_USERNAME=example-backup
+# Optional emergency admin for someone else (e.g. a client's fallback if you are unavailable): sudo with its own
+# password and SSH key, never locked by password ageing, and root gets an email at each of its logins.
+USER_CREATE_EMERGENCY_USER=n
+#USER_EMERGENCY_USERNAME=client
 
 # System
 CONFIGURE_LVM=y
@@ -711,7 +765,7 @@ The provisioning script calls this automatically twice:
 After provisioning, a custom health check script is generated at:
 
 ```
-/home/<username>/ubuntu_health_check.sh
+/usr/local/sbin/ubuntu_health_check.sh
 ```
 
 Run it any time (as root) to get a colour-coded status report covering:
@@ -733,7 +787,7 @@ Run it any time (as root) to get a colour-coded status report covering:
 - **Wazuh Server** (only shown when a server component is installed) — see [Wazuh Server](#wazuh-server)
 
 ```bash
-sudo ~/ubuntu_health_check.sh
+sudo ubuntu_health_check.sh
 ```
 
 ---

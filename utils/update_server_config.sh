@@ -29,6 +29,8 @@
 # unless you confirm here that a NEW ssh login works. Existing sessions are never closed by a reload.
 #
 # Keep the SSH settings in sync with ubuntu_provision.sh (steps 11 and 23).
+# Not touched here: /etc/ssh/sshd_config.d/90-<backup user>-readonly.conf, written by ubuntu_provision.sh, which
+# limits the backup user to read-only rsync. The backup user is kept in AllowUsers when it is there today.
 set -uo pipefail
 
 SSHD_DIR=/etc/ssh/sshd_config.d
@@ -155,6 +157,17 @@ authenticationmethods printmotd loglevel banner hostbasedauthentication permitus
 kexalgorithms challengeresponseauthentication protocol"   # last two: obsolete names written by older versions
 
 # Print the managed part of the drop-in. Same values as ubuntu_provision.sh step 11 (+ step 23 when CIS=y).
+# The account git clients use for Forgejo over SSH (Forgejo's RUN_USER, normally 'git'), or nothing when
+# Forgejo is not installed. Forgejo uses the system OpenSSH, so this account must be in AllowUsers.
+forgejo_ssh_user() {
+    local u
+    [[ -x /usr/local/bin/forgejo ]] || return 0
+    u=$(sed -n 's/^[[:space:]]*RUN_USER[[:space:]]*=[[:space:]]*\([a-z_][a-z0-9_-]*\)[[:space:]]*$/\1/p' \
+          /etc/forgejo/app.ini 2>/dev/null | head -n 1)
+    u=${u:-git}
+    id "$u" >/dev/null 2>&1 && echo "$u"
+}
+
 ssh_managed_block() {   # ssh_managed_block "ALLOW_USERS" CIS(y/n) [USEPAM yes/no, default yes]
     cat <<EOF
 UsePAM ${3:-yes}
@@ -305,11 +318,14 @@ section_ssh() {
     echo "  Drop-in: $target"
 
     # AllowUsers: keep what sshd uses today (drop-in or old sshd_config lines); a server without any gets the
-    # admin (+ forgejo when it exists).
+    # admin. Forgejo's git account is added when Forgejo is installed (git over SSH needs it).
+    local fuser
+    fuser=$(forgejo_ssh_user)
     allow_default=$("$SSHD" -T 2>/dev/null | awk '$1 == "allowusers" { for (i = 2; i <= NF; i++) printf "%s ", $i }' | sed 's/ $//')
-    if [[ -z "$allow_default" ]]; then
-        allow_default="$admin"
-        id forgejo >/dev/null 2>&1 && allow_default+=" forgejo"
+    [[ -z "$allow_default" ]] && allow_default="$admin"
+    if [[ -n "$fuser" ]] && ! tr ' ' '\n' <<<"$allow_default" | grep -qxF -- "$fuser"; then
+        echo "  Forgejo is installed: '$fuser' is added to the suggested AllowUsers (needed for git over SSH)."
+        allow_default+=" $fuser"
     fi
     echo "  Current effective settings (sshd -T):"
     "$SSHD" -T 2>/dev/null | grep -E '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication|authenticationmethods|allowusers|x11forwarding|maxauthtries) ' | sed 's/^/      /'
@@ -363,7 +379,7 @@ section_ssh() {
     cat "$target" "$SSHD_MAIN" 2>/dev/null | awk '/^[[:space:]]*Include[[:space:]]/ { exit } 1' \
         | grep -qiE '^[[:space:]]*(Ciphers|Banner)[[:space:]]' && cis_default=y   # drop-in, or old lines above Include
     ask_yn cis "Include the CIS settings (ciphers, MACs, KEX, LogLevel, login banner)?" "$cis_default"
-    [[ "$cis" == "y" ]] && id forgejo >/dev/null 2>&1 && forgejo=y   # banner text breaks git over ssh
+    [[ "$cis" == "y" && -n "$fuser" ]] && forgejo=y   # banner text breaks git over ssh
 
     # ---- build the new drop-in: managed settings + anything else the old file had ----
     local new="$WORK/sshd-new.conf"
@@ -375,11 +391,12 @@ section_ssh() {
     : > "$WORK/kept-global"; : > "$WORK/kept-match"
     if [[ -f "$target" ]]; then
         # Global directives not managed here are kept; Match blocks are kept, except the provisioner's
-        # "Match User forgejo" block, which is written again below when it is needed.
-        awk -v managed="$SSH_MANAGED" -v G="$WORK/kept-global" -v MF="$WORK/kept-match" '
+        # "Match User <Forgejo's git account>" block (older versions: "Match User forgejo"), which is written
+        # again below when it is needed.
+        awk -v managed="$SSH_MANAGED" -v G="$WORK/kept-global" -v MF="$WORK/kept-match" -v fu="${fuser:-forgejo}" '
             BEGIN { n = split(managed, m, /[ \n]+/); for (i = 1; i <= n; i++) M[m[i]] = 1 }
             /^[[:space:]]*[Mm]atch[[:space:]]/ { inmatch = 1
-                skip = ($0 ~ /^[[:space:]]*[Mm]atch[[:space:]]+[Uu]ser[[:space:]]+forgejo[[:space:]]*$/) }
+                skip = ($0 ~ /^[[:space:]]*[Mm]atch[[:space:]]+[Uu]ser[[:space:]]+/ && ($3 == "forgejo" || $3 == fu) && NF == 3) }
             inmatch { if (!skip && $0 !~ /^[[:space:]]*$/) print > MF; next }
             /^[[:space:]]*(#|$)/ { next }
             { if (!(tolower($1) in M)) print > G }' "$target"
@@ -389,7 +406,7 @@ section_ssh() {
         echo "  Kept from the previous file (not managed here):"; sed 's/^/      /' "$WORK/kept-global"
     fi
     # Match blocks must come last: everything after a Match line belongs to it
-    [[ "$forgejo" == "y" ]] && printf '\nMatch User forgejo\n    Banner none\n' >> "$new"
+    [[ "$forgejo" == "y" ]] && printf '\nMatch User %s\n    Banner none\n' "$fuser" >> "$new"
     if [[ -s "$WORK/kept-match" ]]; then
         { echo ""; cat "$WORK/kept-match"; } >> "$new"
         echo "  Kept Match blocks:"; sed 's/^/      /' "$WORK/kept-match"

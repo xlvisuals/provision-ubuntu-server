@@ -25,7 +25,6 @@ REQUIRED_PATHS=(
     "/etc/wazuh-indexer/certs" "/etc/wazuh-dashboard/certs" 
     "/var/lib/forgejo/data/forgejo.db" "/var/lib/grafana/grafana.db"
     "/etc/postgresql" "/etc/postfix" "/etc/aliases"
-    "/etc/ssh/sshd_config.d/01-xlvisuals-hardened.conf"
     "/etc/systemd/system/apt-daily.timer.d/override.conf"
     "/etc/systemd/system/apt-daily-upgrade.timer.d/override.conf"
     "/etc/security/limits.d/xlvisuals.conf"

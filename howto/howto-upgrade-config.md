@@ -63,7 +63,7 @@ Questions:
 | Question | Default |
 |---|---|
 | Admin (sudo) user who must always be able to log in | the user in the drop-in's file name, else the user running `sudo` |
-| AllowUsers | the users sshd allows today (`sshd -T`), else the admin (+ `forgejo` if that user exists) |
+| AllowUsers | the users sshd allows today (`sshd -T`), else the admin; when Forgejo is installed its git account (`RUN_USER` in `/etc/forgejo/app.ini`, normally `git`) is added, because git over SSH needs it |
 | Switch UsePAM to yes? (only when it is `no` today) | n |
 | Include the CIS settings? | y if the current config has `Ciphers` or `Banner` |
 | Apply these changes? | n |
