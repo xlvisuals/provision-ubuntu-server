@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# grant-backup-read - let the backup user read web app folders, through ACLs.
+# Installed by ubuntu_provision.sh (user names filled in at install time).
+#
+# Usage: sudo grant-backup-read /home/%%USER_APP_USERNAME%%/<app folder>   add a folder and apply now
+#        sudo grant-backup-read --refresh                         re-apply to every added folder
+#                                                                 (run hourly by grant-backup-read.timer)
+#        sudo grant-backup-read --list                            show the added folders
+#
+# Rule: the backup user may read what the web app user's GROUP may read, and nothing more:
+#   - files that are group-readable get read access for the backup user;
+#   - folders that the group may list and enter get the same for the backup user;
+#   - private files and folders (no group read) stay private. They are listed, because a backup that
+#     includes them will report errors.
+# The backup user is not put into the group (the apps' files are often group-writable), and no default ACLs
+# are used: a default ACL makes Linux ignore the umask of the process that creates a file, which would make
+# files the app means to keep private readable by its group and others. New files are picked up by --refresh.
+# Only folders inside the web app user's home, and never hidden ones such as ~/.ssh.
+set -euo pipefail
+
+APP_USER="%%USER_APP_USERNAME%%"
+BACKUP_USER="%%USER_BACKUP_USERNAME%%"
+LIST=/etc/grant-backup-read.conf      # one folder per line
+
+fail() { echo "Error: $*" >&2; exit 1; }
+
+[[ $EUID -eq 0 ]] || fail "run with sudo"
+[[ "$APP_USER" != %%* && "$BACKUP_USER" != %%* ]] || fail "user names were not filled in at install time"
+id "$APP_USER" >/dev/null 2>&1    || fail "user '$APP_USER' does not exist"
+id "$BACKUP_USER" >/dev/null 2>&1 || fail "user '$BACKUP_USER' does not exist"
+command -v setfacl >/dev/null     || fail "setfacl not found (sudo apt install acl)"
+HOME_DIR=$(getent passwd "$APP_USER" | cut -d: -f6)
+[[ -n "$HOME_DIR" && -d "$HOME_DIR" ]] || fail "home folder of '$APP_USER' not found"
+
+# Prints the checked absolute path of an allowed folder, or fails
+check_folder() {
+  local dir rel
+  dir=$(realpath -e -- "$1" 2>/dev/null) || { echo "'$1' does not exist" >&2; return 1; }
+  [[ -d "$dir" ]] || { echo "$dir is not a folder" >&2; return 1; }
+  case "$dir" in
+    "$HOME_DIR"/?*) ;;
+    *) echo "$dir is not inside $HOME_DIR" >&2; return 1 ;;
+  esac
+  rel=${dir#"$HOME_DIR"/}
+  [[ "$rel" != .* ]] || { echo "refusing a hidden folder ($rel): it may hold keys or other secrets" >&2; return 1; }
+  printf '%s\n' "$dir"
+}
+
+apply() {   # apply FOLDER (already checked)
+  local dir=$1 private
+  setfacl -m "u:$BACKUP_USER:x" "$HOME_DIR"     # pass through the home folder only, no listing
+  # Only what the group can read but others cannot (others' access needs no ACL). Never follows symlinks.
+  find "$dir" -type d -perm -g=rx ! -perm -o=rx -print0 | xargs -0 -r setfacl -m "u:$BACKUP_USER:rx"
+  find "$dir" -type f -perm -g=r  ! -perm -o=r  -print0 | xargs -0 -r setfacl -m "u:$BACKUP_USER:r"
+  private=$(find "$dir" \( -type d ! -perm -g=rx ! -perm -o=rx \) -o \( -type f ! -perm -g=r ! -perm -o=r \) \
+            2>/dev/null | head -n 20)
+  if [[ -n "$private" ]]; then
+    echo "  $dir: private (no group read) - not readable by '$BACKUP_USER' (up to 20 shown):"
+    echo "$private" | sed 's/^/    /'
+  else
+    echo "  $dir: '$BACKUP_USER' can read everything the group can read"
+  fi
+}
+
+case "${1:-}" in
+  --refresh)
+    [[ -f "$LIST" ]] || exit 0
+    while IFS= read -r line; do
+      [[ -z "$line" || "$line" == \#* ]] && continue
+      if dir=$(check_folder "$line"); then apply "$dir"; else echo "  skipped: $line"; fi
+    done < "$LIST"
+    ;;
+  --list)
+    [[ -f "$LIST" ]] && grep -v '^[[:space:]]*\(#\|$\)' "$LIST" || true
+    ;;
+  ""|-*)
+    echo "Usage: sudo $0 /home/$APP_USER/<app folder> | --refresh | --list"; exit 1
+    ;;
+  *)
+    [[ $# -eq 1 ]] || fail "one folder at a time"
+    dir=$(check_folder "$1") || exit 1
+    touch "$LIST"; chmod 644 "$LIST"
+    grep -qxF -- "$dir" "$LIST" || { echo "$dir" >> "$LIST"; echo "Added $dir to $LIST (re-applied hourly)"; }
+    apply "$dir"
+    ;;
+esac

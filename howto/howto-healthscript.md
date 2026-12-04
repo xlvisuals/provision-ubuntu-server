@@ -20,6 +20,7 @@ It provides a colour-coded status report covering:
 - TCP transmit offloading status
 - Failed systemd units
 - Recent failed SSH logins
+- Password expiry for root and every login account: sudo or not, the expiry date and days left, when an expired password locks the account, accounts without a password (SSH key only), accounts that must change their password at the next login, empty passwords, and account expiry dates
 - Pending package updates
 - Packages excluded from unattended upgrades and pinned (held) packages, and whether an update is waiting for them
 - Service status (running/stopped/failed/not installed) for all installed services

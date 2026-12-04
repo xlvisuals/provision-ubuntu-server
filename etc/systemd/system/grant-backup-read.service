@@ -1,0 +1,8 @@
+[Unit]
+Description=Let the backup user read new group-readable files in the web app folders
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/grant-backup-read --refresh
+Nice=19
+IOSchedulingClass=idle

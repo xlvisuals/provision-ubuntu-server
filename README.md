@@ -777,6 +777,7 @@ Run it any time (as root) to get a colour-coded status report covering:
 - TCP transmit offloading status
 - Failed systemd units
 - Recent failed SSH logins
+- Password expiry for root and every login account: sudo or not, the expiry date and days left, when an expired password locks the account, accounts without a password (SSH key only), accounts that must change their password at the next login, empty passwords, and account expiry dates
 - Pending package updates
 - Service status for all installed services (including whether the Coraza module still matches nginx, and its mode)
 - Installed service versions: for each installed service, the package version and the date and time it was last installed or updated (from `/var/log/dpkg.log*`); Forgejo and LiveKit show their binary version and install time

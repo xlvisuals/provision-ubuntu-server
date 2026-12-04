@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly: let the backup user read new files in the web app folders
+
+[Timer]
+# Shortly before the backup jobs, which typically run a few minutes past the hour
+OnCalendar=*-*-* *:55:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

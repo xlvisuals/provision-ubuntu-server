@@ -1,0 +1,22 @@
+#!/bin/sh
+# notify-login - email root when one of the listed accounts logs in over SSH (e.g. an emergency admin account).
+# Installed by ubuntu_provision.sh / utils/migrate_users.sh, called by PAM from /etc/pam.d/sshd:
+#     session optional pam_exec.so quiet /usr/local/sbin/notify-login
+# Accounts: one per line in /etc/notify-login.conf. The mail goes to root (Postfix forwards it).
+# Never blocks or delays a login: 'optional' in PAM, always exits 0, and the mail is sent in the background.
+
+[ "$PAM_TYPE" = "open_session" ] || exit 0
+[ -n "$PAM_USER" ] && [ -f /etc/notify-login.conf ] || exit 0
+grep -qxF -- "$PAM_USER" /etc/notify-login.conf || exit 0
+
+host=$(hostname -f 2>/dev/null || hostname)
+when=$(date '+%Y-%m-%d %H:%M:%S %Z')
+logger -t notify-login -- "SSH login of $PAM_USER from ${PAM_RHOST:-unknown}"
+[ -x /usr/sbin/sendmail ] || exit 0
+(
+  printf 'To: root\nSubject: [%s] SSH login: %s from %s\n\n' "$host" "$PAM_USER" "${PAM_RHOST:-unknown}"
+  printf 'Account:  %s\nFrom:     %s\nServer:   %s\nTime:     %s\n\n' "$PAM_USER" "${PAM_RHOST:-unknown}" "$host" "$when"
+  printf 'This account is on the login alert list (/etc/notify-login.conf).\n'
+  printf 'If you did not expect this login, check it now: last -a %s; journalctl -u ssh\n' "$PAM_USER"
+) | /usr/sbin/sendmail -t -oi >/dev/null 2>&1 &
+exit 0

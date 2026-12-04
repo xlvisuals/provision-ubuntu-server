@@ -6711,6 +6711,60 @@ echo "==========================================="
 journalctl _SYSTEMD_UNIT=ssh.service --no-pager -n 5 --grep "Failed|Invalid"
 
 echo ""
+echo "Password expiry (login accounts)"
+echo "==========================================="
+# root and every account with UID >= 1000, from /etc/shadow (not 'chage -l': its output depends on the locale).
+# An expired password must be changed at the next login (sudo refuses until then); after the inactive days
+# the account is locked and SSH key logins are refused too.
+TODAY_DAYS=$(( $(date +%s) / 86400 ))
+day_to_date() { date -u -d "@$(( $1 * 86400 ))" +%Y-%m-%d; }
+printf '  %-18s %-6s %s\n' "Account" "sudo" "Password"
+awk -F: '$1 == "root" || ($3 >= 1000 && $1 != "nobody") { print $1 }' /etc/passwd | while read -r ACC; do
+    IFS=: read -r _ PW LAST _ MAX _ INACT ACCEXP <<< "$(getent shadow "$ACC")"
+    SUDO=no
+    id -nG "$ACC" 2>/dev/null | tr ' ' '\n' | grep -qxE 'sudo|admin' && SUDO=yes
+    [[ "$ACC" == "root" ]] && SUDO=-
+    if [[ -z "$PW" ]]; then
+        STATE="${RED}[EMPTY PASSWORD]${NC}"
+    elif [[ "$PW" == "*" || "$PW" == "!"* ]]; then
+        if [[ "$PW" == "*" ]]; then STATE="${GREY}no password (SSH key only)${NC}"
+        else STATE="${GREY}password locked (passwd -l; SSH key only)${NC}"; fi
+        # still subject to ageing: an "expired" account also blocks key logins and cron
+        if [[ -n "$MAX" && "$MAX" -ge 0 && "$MAX" -lt 99999 && -n "$LAST" ]]; then
+            STATE="$STATE, ${YELLOW}[password ageing on: expires $(day_to_date $(( LAST + MAX )))]${NC}"
+        fi
+    elif [[ "$LAST" == "0" ]]; then
+        STATE="${YELLOW}[must be changed at next login]${NC}"
+    elif [[ -z "$MAX" || "$MAX" -lt 0 || "$MAX" -ge 99999 || -z "$LAST" ]]; then
+        STATE="${GREEN}[never expires]${NC}"
+    else
+        EXP=$(( LAST + MAX )); LEFT=$(( EXP - TODAY_DAYS ))
+        LOCK=""
+        [[ -n "$INACT" && "$INACT" -ge 0 ]] && LOCK=$(( EXP + INACT ))
+        if [[ -n "$LOCK" && "$TODAY_DAYS" -gt "$LOCK" ]]; then
+            STATE="${RED}[LOCKED since $(day_to_date "$LOCK"): expired $(day_to_date "$EXP")]${NC}"
+        elif [[ "$LEFT" -lt 0 ]]; then
+            STATE="${RED}[EXPIRED $(day_to_date "$EXP")${LOCK:+, locks $(day_to_date "$LOCK")}]${NC}"
+        elif [[ "$LEFT" -lt 14 ]]; then
+            STATE="${RED}[expires $(day_to_date "$EXP"), ${LEFT}d left${LOCK:+; locks $(day_to_date "$LOCK")}]${NC}"
+        elif [[ "$LEFT" -lt 30 ]]; then
+            STATE="${YELLOW}[expires $(day_to_date "$EXP"), ${LEFT}d left${LOCK:+; locks $(day_to_date "$LOCK")}]${NC}"
+        else
+            STATE="${GREEN}[expires $(day_to_date "$EXP"), ${LEFT}d left${LOCK:+; locks $(day_to_date "$LOCK")}]${NC}"
+        fi
+    fi
+    if [[ -n "$ACCEXP" && "$ACCEXP" -ge 0 ]]; then
+        if [[ "$ACCEXP" -le "$TODAY_DAYS" ]]; then
+            STATE="$STATE, ${RED}[ACCOUNT EXPIRED $(day_to_date "$ACCEXP")]${NC}"
+        else
+            STATE="$STATE, account expires $(day_to_date "$ACCEXP")"
+        fi
+    fi
+    printf '  %-18s %-6s ' "$ACC" "$SUDO"
+    echo -e "$STATE"
+done
+
+echo ""
 echo "Pending updates"
 echo "==========================================="
 apt-get -s upgrade 2>/dev/null | grep -P "^\d+ upgraded" || echo "Could not check."
