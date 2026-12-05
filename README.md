@@ -331,6 +331,7 @@ A timestamped log is written automatically to `/var/log/ubuntu_provision_<date>.
 | `usr/local/sbin/reboot-required-check` | Exit 1 and say why when the server needs a reboot (flag, newer installed kernel, needrestart). Used by the Monit `reboot-required` check and `upgrade-held-packages` (installed to `/usr/local/sbin`) |
 | `usr/local/sbin/notify-login` | Emails root when an account listed in `/etc/notify-login.conf` logs in over SSH (PAM `pam_exec`); installed for the emergency admin |
 | `utils/migrate_users.sh` | Moves an existing server from one shared sudo account to the admin / web app user / backup user setup, in two runs that cannot lock you out; see [Users](#users) |
+| `utils/forgejo_secrets.sh` | Moves Forgejo's secrets out of `app.ini` into `/etc/forgejo/secrets` (one file each, `root:git` 640), so `app.ini` can be kept in git; see [Forgejo secrets](#forgejo-secrets) |
 | `utils/update_server_config.sh` | Safely re-applies the SSH hardening and the automatic-update settings on an existing server: backup, diff, test, rollback (see [Updating settings on existing servers](#updating-settings-on-existing-servers)) |
 | `utils/wazuh_server_tune.sh` | Tunes a Wazuh server (indexer heap, shards, alert retention, read-only health user); called by the provisioning script, also usable on an existing server |
 | `etc/` | Service configuration templates with `%%PLACEHOLDER%%` variables |
@@ -1152,6 +1153,27 @@ sudo ./utils/upgrade_forgejo.sh 16.0.4
 ```
 
 The script fetches the latest release from the Codeberg API, backs up the database (sqlite3, MySQL, or PostgreSQL — detected automatically from `/etc/forgejo/app.ini`), stops the service, replaces the binary, and restarts. Backups are written to `/var/backups/forgejo/`.
+
+##### Forgejo secrets
+
+`utils/forgejo_secrets.sh` moves Forgejo's four secrets (`INTERNAL_TOKEN`, `SECRET_KEY`, `JWT_SECRET`, `LFS_JWT_SECRET`) out of `/etc/forgejo/app.ini` into one file each in `/etc/forgejo/secrets` (`root:git` 640, folder 750). `app.ini` then refers to them with `*_URI = file:/etc/forgejo/secrets/<name>` and holds no secrets, so it can be kept in git. Run it once per server:
+
+```bash
+# Write the files and switch app.ini to them (backup, test as 'git', put back if the test fails)
+sudo ./utils/forgejo_secrets.sh --update-config
+sudo systemctl restart forgejo          # right away: until then git over SSH fails (new INTERNAL_TOKEN)
+
+# Only write the files, when app.ini comes from a repo that already uses the *_URI keys
+sudo ./utils/forgejo_secrets.sh
+```
+
+- `INTERNAL_TOKEN`, `JWT_SECRET` and `LFS_JWT_SECRET` get new values (old copies of `app.ini` may hold the old ones). That only invalidates tokens Forgejo issued. `--keep-current` copies them instead.
+- `SECRET_KEY` encrypts stored data (2FA secrets, Actions secrets, webhook authorization headers), so it is copied from `app.ini`. Many installs have none; Forgejo then uses its public built-in default. The script checks the database (sqlite3, MySQL via root's socket, PostgreSQL via the `postgres` user): if nothing is encrypted with the default, it generates a new key. If something is, or the database cannot be checked, it stops without writing `secret_key` or touching `app.ini`; choose `--new-secret-key` (2FA must be set up again) or `--keep-default-key`.
+- Existing secret files are never overwritten, except a `secret_key` that holds the built-in default. Running it again changes nothing.
+- Forgejo refuses to start if a secret file is missing, empty or unreadable for `git`.
+- Not covered: the database password (`[database] PASSWD`, MySQL/PostgreSQL only) and an SMTP password (`[mailer] PASSWD`, not set when mail goes through the local Postfix) stay in `app.ini`.
+- New installs still get their secrets written into `app.ini` by the provisioning script; run this afterwards to move them.
+
 
 #### PyPy
 

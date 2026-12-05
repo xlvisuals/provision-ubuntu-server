@@ -2,7 +2,7 @@
 #
 # UBUNTU 24.04 and 26.04 SERVER PROVISIONING SCRIPT
 # by Axel Busch + Claude
-# 20 November 2026
+# 05 December 2026
 # -----------------------------------------------------------------------------------------
 #
 # Usage: sudo bash ubuntu_provision.sh [ubuntu_provision.conf]
@@ -22,7 +22,7 @@
 #   - Security:     UFW, Fail2Ban, Suricata, auditd, Wazuh Agent, IP blocklist, modprobe blocklist,
 #					Wazuh Server (manager+indexer+dashboard), Coraza
 #   - Tools:        vim, nano, micro, ne, tmux, btop, ncdu, rsync, dnsutils, vnstat, nload
-#                   ethtool, nmap, lynis, git, git-lfs, jq, smartmontools (bare metal only)
+#                   ethtool, nmap, lynis, git, git-lfs, jq, sqlite3, smartmontools (bare metal only)
 #
 # MODIFIES (all optional):
 #   - System:   LVM resize, swap file, file limits, kernel tuning (sysctl)
@@ -2643,9 +2643,10 @@ echo "--- 9. Install recommended tools ---"
 if [[ "$INSTALL_PACKAGES" =~ ^[Yy]$ ]]; then
     wait_for_apt
     apt_install apt-file apt-show-versions apt-utils arping btop ca-certificates curl debsums dnsutils \
-          git git-lfs gnupg gnupg2 gpg iftop iotop iputils-ping jq lsb-release lsof mc micro mtr nano ncdu ne \
-          needrestart net-tools nethogs nload nmap p7zip-full rsync sed socat speedtest-cli sysstat tmux traceroute tree \
-          unattended-upgrades unzip update-notifier-common vim vim-gui-common vnstat wget zip ethtool
+          git git-lfs gnupg gnupg2 gpg iftop iotop iputils-ping jq lsb-release lsof mc micro mtr nano \
+          ncdu ne needrestart net-tools nethogs nload nmap sqlite3 p7zip-full rsync sed socat sysstat \
+          tmux traceroute tree speedtest-cli unattended-upgrades unzip update-notifier-common vim \
+          vim-gui-common vnstat wget zip ethtool
     apt-file update
 
     # vnstat: lightweight per-interface traffic accounting (used by the health check)
