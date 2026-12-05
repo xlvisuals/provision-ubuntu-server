@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the outbound limits (after boot and daily)
+
+[Timer]
+OnBootSec=2min
+OnCalendar=daily
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+# Rebuilds the outbound limits with host names resolved again (a mail relay's address can change).
+[Unit]
+Description=Outbound limits per user (resolve host names, reload)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/egress-limits apply

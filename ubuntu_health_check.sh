@@ -290,6 +290,37 @@ echo "==========================================="
 journalctl _SYSTEMD_UNIT=ssh.service --no-pager -n 5 --grep "Failed|Invalid"
 
 echo ""
+echo "Outbound limits (egress-limits)"
+echo "==========================================="
+# Service users may only connect where /etc/egress-limits.conf allows; blocked attempts are logged as "egress-limits: ".
+if [[ ! -x /usr/local/sbin/egress-limits ]]; then
+    echo -e "  ${YELLOW}Not installed${NC} (ubuntu_provision.sh: CONFIGURE_EGRESS=y)"
+elif ! nft list table inet egress_limits >/dev/null 2>&1; then
+    echo -e "  ${RED}Rules not loaded${NC}: sudo egress-limits apply"
+else
+    EG_MODE=$(awk '$1 == "mode" {print $2}' /etc/egress-limits.conf 2>/dev/null | tail -n 1)
+    EG_USERS=$(awk '!/^[[:space:]]*(#|$)/ && $1 != "mode" {print $1}' /etc/egress-limits.conf 2>/dev/null | sort -u | tr '\n' ' ')
+    EG_BLOCKED=$(journalctl -k --since "24 hours ago" -g 'egress-limits: ' --no-pager -q 2>/dev/null | wc -l)
+    if [[ "$EG_MODE" == "enforce" ]]; then
+        echo -e "  Mode: ${GREEN}enforce${NC}"
+    else
+        echo -e "  Mode: ${YELLOW}${EG_MODE:-?}${NC} (only logs: set 'mode enforce' in /etc/egress-limits.conf, then: sudo egress-limits apply)"
+    fi
+    echo "  Limited users: ${EG_USERS:-none}"
+    if [[ "$EG_BLOCKED" -gt 0 ]]; then
+        echo -e "  ${YELLOW}$EG_BLOCKED blocked connection(s) logged in 24 hours${NC} (log mode: would be blocked). Last ones:"
+        journalctl -k --since "24 hours ago" -g 'egress-limits: ' --no-pager -q 2>/dev/null | tail -n 5 |
+            sed -E 's/.*(DST=[^ ]+).*(DPT=[0-9]+).*(UID=[0-9]+).*/\3 \1 \2/' | while read -r U D P; do
+                printf '    %-10s %-26s %s\n' "$(getent passwd "${U#UID=}" | cut -d: -f1)" "$D" "$P"
+            done
+    else
+        echo -e "  ${GREEN}No blocked connections in 24 hours${NC}"
+    fi
+    systemctl is-enabled --quiet egress-limits.service 2>/dev/null ||
+        echo -e "  ${RED}egress-limits.service is not enabled: the rules are not loaded at boot${NC}"
+fi
+
+echo ""
 echo "Pending updates"
 echo "==========================================="
 apt-get -s upgrade 2>/dev/null | grep -P "^\d+ upgraded" || echo "Could not check."

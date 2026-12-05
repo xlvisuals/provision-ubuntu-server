@@ -98,7 +98,7 @@ if [[ -n "${INSTALL_DEFAULT:-}" ]]; then
     done
     for var in CONFIGURE_LVM CONFIGURE_SWAP CONFIGURE_APPARMOR TUNE_SYSTEM \
                UNINSTALL_PACKAGES UPDATE_PACKAGES INSTALL_PACKAGES \
-               DISABLE_TX_OFFLOAD CONFIGURE_MODULEJAIL CONFIGURE_CIS_HARDENING \
+               DISABLE_TX_OFFLOAD CONFIGURE_MODULEJAIL CONFIGURE_CIS_HARDENING CONFIGURE_EGRESS \
                CONFIGURE_UBUNTU_PRO; do
         [[ -z "${!var:-}" ]] && printf -v "$var" "$INSTALL_DEFAULT"
     done
@@ -203,7 +203,7 @@ save_config() {
     else
         config_output_file="provision_$(date +%F_%H%M%S).conf"
     fi
-    set | grep -E "^(INSTALL_|CONFIGURE_|CREATE_|MYSQL_|PG_|POSTFIX_|MONIT_|GRAFANA_|FORGEJO_|WAZUH_|NGINX_|APPARMOR_|AUTO_|DISABLE_|LVM_RESIZE_|SWAP_|TUNE_|UNINSTALL_|UPDATE_|USER_|HOLD_|HELD_|EXCLUDE_|PIN_|CURRENT_TIMEZONE|NEW_TIMEZONE|CHANGE_HOSTNAME|NEW_HOSTNAME|DB_EXTRA_|LETSENCRYPT_|LIVEKIT_|CPYTHON_)" \
+    set | grep -E "^(INSTALL_|CONFIGURE_|CREATE_|MYSQL_|PG_|POSTFIX_|MONIT_|GRAFANA_|FORGEJO_|WAZUH_|NGINX_|APPARMOR_|AUTO_|DISABLE_|LVM_RESIZE_|SWAP_|TUNE_|UNINSTALL_|UPDATE_|USER_|HOLD_|HELD_|EXCLUDE_|PIN_|CURRENT_TIMEZONE|NEW_TIMEZONE|CHANGE_HOSTNAME|NEW_HOSTNAME|DB_EXTRA_|LETSENCRYPT_|LIVEKIT_|CPYTHON_|EGRESS_)" \
         | grep -vE "PASSWORD|PASS|SECRET|TOKEN|MACHINE_ARCH|LIVEKIT_ROTATE_KEYS" \
         > $config_output_file
     echo "  Configuration parameters written to '$config_output_file'. "
@@ -2091,6 +2091,19 @@ fi
 
 prompt_if_unset CONFIGURE_CIS_HARDENING "Would you like to apply CIS Level 1 hardening? (y/n)" n "n"
 
+prompt_if_unset CONFIGURE_EGRESS "Would you like to limit outbound connections of the service users (egress-limits)? (y/n)" n "y"
+if [[ "$CONFIGURE_EGRESS" =~ ^[Yy]$ ]]; then
+    if [[ -f /etc/egress-limits.conf ]]; then
+        echo "  /etc/egress-limits.conf exists: it is kept as it is (its 'mode' line decides)."
+        : "${EGRESS_MODE:=keep}"
+    fi
+    while true; do
+        prompt_if_unset EGRESS_MODE "  Start in 'log' mode (only log what would be blocked) or 'enforce'? (log/enforce)" n "log"
+        [[ "$EGRESS_MODE" =~ ^(log|enforce|keep)$ ]] && break
+        EGRESS_MODE=''; echo "  Please enter log or enforce."
+    done
+fi
+
 prompt_if_unset CREATE_HEALTHSCRIPT "Would you like to create and run the Health Check script? (y/n)" n "y"
 
 echo "Configuration complete."
@@ -2359,6 +2372,7 @@ elif [[ "$CONFIGURE_UBUNTU_PRO" =~ ^[Yy]$ ]]; then
   echo "  Token                      : [provided]"
 fi
 echo "Apply CIS Level 1 hardening? : $CONFIGURE_CIS_HARDENING"
+echo "Limit outbound connections?  : $CONFIGURE_EGRESS${EGRESS_MODE:+ (mode: $EGRESS_MODE)}"
 echo "Create and run Health Check? : $CREATE_HEALTHSCRIPT"
 echo ""
 save_config
@@ -6413,6 +6427,99 @@ fi
 
 
 echo ""
+echo "--- 49c. Outbound limits per service user (egress-limits) ---"
+
+# Writes a starting /etc/egress-limits.conf from what is installed here. Every service user that exists is listed;
+# those with known needs get them (mail relay from Postfix's relayhost, Wazuh manager from ossec.conf), the rest only
+# this server. Destinations of web apps, nginx proxies and Grafana data sources on other hosts are not known here:
+# they show up in the log (mode log) and are added by hand.
+write_egress_conf() {
+    local f=$1 mode=$2 u relay host port wz_addrs wz_port fj
+    {
+        echo "# /etc/egress-limits.conf -- where these users may connect (outbound, TCP). Loaded by egress-limits"
+        echo "# (nftables table inet egress_limits, separate from ufw) at boot, and refreshed daily (host names)."
+        echo "# Written by ubuntu_provision.sh on $(date +%F) from what was installed; edit it, then: sudo egress-limits apply"
+        echo "#"
+        echo "# Always allowed for everyone: loopback (local databases, DNS through 127.0.0.53), this server's own addresses,"
+        echo "# and replies on connections made TO this server. For the users below, anything else is logged"
+        echo "# ('egress-limits: ' in the kernel log, UID=<n> is the user) and rejected - or only logged in mode log."
+        echo "# Users not listed are not limited: root, _apt (updates), systemd-timesync/_chrony, livekit (media to clients),"
+        echo "# and wazuh on a Wazuh server."
+        echo "#"
+        echo "#   user   host[,host...]   port[,port...]     a destination"
+        echo "#   user   -                                   only this server"
+        echo "#"
+        echo "# To see what would be blocked: sudo egress-limits status   (or journalctl -k -g 'egress-limits: ')"
+        echo "mode $mode"
+        echo ""
+        if id postfix >/dev/null 2>&1; then
+            relay=$(postconf -h relayhost 2>/dev/null | tr -d '[]' || true)
+            if [[ -n "$relay" ]]; then
+                host=${relay%:*}; port=${relay##*:}; [[ "$relay" == *:* ]] || port=25
+                echo "postfix           $host    $port    # mail relay (Postfix relayhost)"
+            else
+                echo "# postfix: not listed - no relayhost, so it delivers to any mail server (port 25)"
+            fi
+        fi
+        if id wazuh >/dev/null 2>&1 && [[ -f /var/ossec/etc/ossec.conf ]] && \
+           ! [[ "${INSTALL_WAZUHMANAGER:-n}" =~ ^[Yy]$ || -x /var/ossec/bin/wazuh-analysisd ]]; then
+            wz_addrs=$(sed -n 's:.*<address>\([^<]*\)</address>.*:\1:p' /var/ossec/etc/ossec.conf | sort -u | paste -sd, -)
+            wz_port=$(sed -n '/<server>/,/<\/server>/s:.*<port>\([0-9]*\)</port>.*:\1:p' /var/ossec/etc/ossec.conf | head -n 1)
+            [[ -n "$wz_addrs" ]] && echo "wazuh             $wz_addrs    ${wz_port:-1514},1515    # Wazuh manager (events, enrollment)"
+        fi
+        id www-data >/dev/null 2>&1 && \
+            echo "www-data          -    # nginx; add proxy_pass targets on other hosts:  www-data  <host>  <port>"
+        for u in "${USER_APP_USERNAME:-}"; do
+            [[ -n "$u" ]] && id "$u" >/dev/null 2>&1 && \
+                echo "$u    -    # web apps, daemons: add the APIs they call. pip needs PyPI (pypi.org,files.pythonhosted.org 443)"
+        done
+        [[ -n "${USER_BACKUP_USERNAME:-}" ]] && id "$USER_BACKUP_USERNAME" >/dev/null 2>&1 && \
+            echo "$USER_BACKUP_USERNAME    -    # backups are pulled from here; add hosts it pulls from"
+        fj=$(forgejo_ssh_user 2>/dev/null || true)
+        [[ -n "$fj" ]] && [[ -x /usr/local/bin/forgejo ]] && id "$fj" >/dev/null 2>&1 && \
+            echo "$fj               -    # Forgejo (mirrors, webhooks and federation need their hosts)"
+        id grafana >/dev/null 2>&1 && echo "grafana           -    # add data sources on other hosts:  grafana  <host>  <port>"
+        for u in mysql postgres valkey redis mosquitto; do
+            if id "$u" >/dev/null 2>&1; then printf '%-17s -\n' "$u"; fi
+        done
+        true
+    } > "$f"
+    return 0
+}
+
+if [[ "$CONFIGURE_EGRESS" =~ ^[Yy]$ ]]; then
+    command -v nft >/dev/null 2>&1 || apt_install nftables
+    if [[ -f "$CONFIG_DIR/usr/local/sbin/egress-limits" ]]; then
+        install -o root -g root -m 755 "$CONFIG_DIR/usr/local/sbin/egress-limits" /usr/local/sbin/egress-limits
+        install -o root -g root -m 644 "$CONFIG_DIR/etc/systemd/system/egress-limits.service" \
+            "$CONFIG_DIR/etc/systemd/system/egress-limits-refresh.service" \
+            "$CONFIG_DIR/etc/systemd/system/egress-limits-refresh.timer" /etc/systemd/system/
+        systemctl daemon-reload
+        if [[ -f /etc/egress-limits.conf ]]; then
+            echo "  Kept /etc/egress-limits.conf ($(awk '$1 == "mode" {print "mode " $2}' /etc/egress-limits.conf | tail -n 1))"
+        else
+            [[ "$EGRESS_MODE" =~ ^(log|enforce)$ ]] || EGRESS_MODE=log
+            write_egress_conf /etc/egress-limits.conf "$EGRESS_MODE"
+            chmod 644 /etc/egress-limits.conf
+            echo "  Wrote /etc/egress-limits.conf (mode $EGRESS_MODE) for: $(awk '!/^[[:space:]]*(#|$)/ && $1 != "mode" {print $1}' /etc/egress-limits.conf | tr '\n' ' ')"
+        fi
+        if EGRESS_OUT=$(/usr/local/sbin/egress-limits apply 2>&1); then
+            sed 's/^egress-limits: /  /' <<< "$EGRESS_OUT"
+            systemctl enable --quiet egress-limits.service && systemctl enable --quiet --now egress-limits-refresh.timer
+            echo "  [V] Outbound limits loaded (at boot too). Blocked connections: sudo egress-limits status"
+        else
+            echo "  [!] Outbound limits NOT loaded (nothing changed):"
+            sed 's/^/      /' <<< "$EGRESS_OUT"
+        fi
+    else
+        echo "  [!] $CONFIG_DIR/usr/local/sbin/egress-limits missing: outbound limits not set up"
+    fi
+else
+    echo "  Skipped (CONFIGURE_EGRESS=n)"
+fi
+
+
+echo ""
 echo "--- 50. Generating Health Check Script ---"
 
 if [[ "$CREATE_HEALTHSCRIPT" =~ ^[Yy]$ ]]; then
@@ -6764,6 +6871,37 @@ awk -F: '$1 == "root" || ($3 >= 1000 && $1 != "nobody") { print $1 }' /etc/passw
     printf '  %-18s %-6s ' "$ACC" "$SUDO"
     echo -e "$STATE"
 done
+
+echo ""
+echo "Outbound limits (egress-limits)"
+echo "==========================================="
+# Service users may only connect where /etc/egress-limits.conf allows; blocked attempts are logged as "egress-limits: ".
+if [[ ! -x /usr/local/sbin/egress-limits ]]; then
+    echo -e "  ${YELLOW}Not installed${NC} (ubuntu_provision.sh: CONFIGURE_EGRESS=y)"
+elif ! nft list table inet egress_limits >/dev/null 2>&1; then
+    echo -e "  ${RED}Rules not loaded${NC}: sudo egress-limits apply"
+else
+    EG_MODE=$(awk '$1 == "mode" {print $2}' /etc/egress-limits.conf 2>/dev/null | tail -n 1)
+    EG_USERS=$(awk '!/^[[:space:]]*(#|$)/ && $1 != "mode" {print $1}' /etc/egress-limits.conf 2>/dev/null | sort -u | tr '\n' ' ')
+    EG_BLOCKED=$(journalctl -k --since "24 hours ago" -g 'egress-limits: ' --no-pager -q 2>/dev/null | wc -l)
+    if [[ "$EG_MODE" == "enforce" ]]; then
+        echo -e "  Mode: ${GREEN}enforce${NC}"
+    else
+        echo -e "  Mode: ${YELLOW}${EG_MODE:-?}${NC} (only logs: set 'mode enforce' in /etc/egress-limits.conf, then: sudo egress-limits apply)"
+    fi
+    echo "  Limited users: ${EG_USERS:-none}"
+    if [[ "$EG_BLOCKED" -gt 0 ]]; then
+        echo -e "  ${YELLOW}$EG_BLOCKED blocked connection(s) logged in 24 hours${NC} (log mode: would be blocked). Last ones:"
+        journalctl -k --since "24 hours ago" -g 'egress-limits: ' --no-pager -q 2>/dev/null | tail -n 5 |
+            sed -E 's/.*(DST=[^ ]+).*(DPT=[0-9]+).*(UID=[0-9]+).*/\3 \1 \2/' | while read -r U D P; do
+                printf '    %-10s %-26s %s\n' "$(getent passwd "${U#UID=}" | cut -d: -f1)" "$D" "$P"
+            done
+    else
+        echo -e "  ${GREEN}No blocked connections in 24 hours${NC}"
+    fi
+    systemctl is-enabled --quiet egress-limits.service 2>/dev/null ||
+        echo -e "  ${RED}egress-limits.service is not enabled: the rules are not loaded at boot${NC}"
+fi
 
 echo ""
 echo "Pending updates"

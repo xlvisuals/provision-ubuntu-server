@@ -1,0 +1,131 @@
+#!/bin/bash
+# egress-limits — outbound network limits per user, from /etc/egress-limits.conf (nftables table inet egress_limits).
+#
+#   egress-limits  check [CONFIG]   build the rules (resolving host names) and test them with nft -c; changes nothing
+#   egress-limits  apply [CONFIG]   build and load them (atomically: the old table is replaced in one step)
+#   egress-limits  boot             load the rules saved by the last apply (no DNS needed); without them, build them
+#                                   without DNS: host names allow nothing until the refresh timer runs 'apply' (fail closed)
+#   egress-limits  status           show the loaded table with its counters, and the last blocked connections
+#
+# For each listed user: replies on connections made TO this server, loopback and this server's own addresses are always
+# allowed (so nginx, sshd, postfix keep answering; local MySQL, Valkey and DNS through 127.0.0.53 work). New outbound
+# connections only go to the destinations listed for that user; anything else is logged ("egress-limits: ") and
+# dropped, or only logged with 'mode log'. Users not listed (root, _apt, systemd-timesync, ...) are not limited.
+# A host name is resolved on every check/apply; if that fails, its addresses from the previous apply are kept (and a
+# warning printed); a name never resolved has no addresses, so nothing is allowed for it.
+set -uo pipefail
+
+CONFIG=/etc/egress-limits.conf
+STATE=/var/lib/egress-limits
+RULESET=$STATE/ruleset.nft
+TABLE="inet egress_limits"
+
+die() { echo "egress-limits: $*" >&2; exit 1; }
+warn() { echo "egress-limits: WARNING: $*" >&2; }
+
+is_ipv4() { [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?$ ]]; }
+is_ipv6() { [[ $1 == *:* && $1 =~ ^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$ ]]; }
+
+# resolve HOST: prints "4 addr" / "6 addr" lines; falls back to the addresses saved by the last apply
+resolve() {
+  local host=$1 out cache="$STATE/hosts/$1"
+  if is_ipv4 "$host"; then echo "4 $host"; return; fi
+  if is_ipv6 "$host"; then echo "6 $host"; return; fi
+  [[ $host =~ ^[A-Za-z0-9.-]+$ ]] || die "invalid host name: $host"
+  [ -n "${RESOLVE_OFFLINE:-}" ] && { [ -s "$cache" ] && cat "$cache"; return; }
+  out=$( { getent ahostsv4 "$host" | awk '{print "4 " $1}'; getent ahostsv6 "$host" | awk '$1 !~ /^::ffff:/ {print "6 " $1}'; } | sort -u)
+  if [ -n "$out" ]; then
+    echo "$out"
+    [ -n "${SAVE_HOSTS:-}" ] && { mkdir -p "$STATE/hosts" && printf '%s\n' "$out" > "$cache"; }
+  elif [ -s "$cache" ]; then
+    warn "$host does not resolve now: using its addresses from the last apply"
+    cat "$cache"
+  else
+    warn "$host does not resolve and was never resolved: nothing is allowed to it"
+  fi
+}
+
+# build CONFIG: prints the complete nft script on stdout
+build() {
+  local conf=$1 mode="" line user hosts ports uid u4 u6 h fam addr
+  local -a limited=() rules=()
+  declare -A seen=()
+  [ -f "$conf" ] || die "$conf not found"
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%%#*}; read -r -a f <<< "$line"
+    [ ${#f[@]} -eq 0 ] && continue
+    if [ "${f[0]}" = mode ]; then
+      [ ${#f[@]} -eq 2 ] && [[ ${f[1]} =~ ^(enforce|log)$ ]] || die "$conf: 'mode' must be 'enforce' or 'log'"
+      mode=${f[1]}; continue
+    fi
+    user=${f[0]}; hosts=${f[1]:-}; ports=${f[2]:-}
+    [[ $user =~ ^[a-z_][a-z0-9_-]*$ ]] || die "$conf: invalid user name '$user'"
+    uid=$(id -u "$user" 2>/dev/null) || { warn "user $user does not exist here: skipped"; continue; }
+    [ "$uid" -ne 0 ] || die "$conf: root cannot be limited here (it could undo the rules anyway)"
+    [ -n "${seen[$uid]:-}" ] || { limited+=("$uid"); seen[$uid]=1; }
+    [ "$hosts" = - ] && { [ -z "$ports" ] || die "$conf: '$user -' takes no ports"; continue; }
+    [ -n "$hosts" ] && [ -n "$ports" ] && [ ${#f[@]} -eq 3 ] ||
+      die "$conf: '$line' must be:  user  host[,host...]  port[,port...]   (or  user  -)"
+    [[ $ports =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || die "$conf: invalid ports '$ports'"
+    u4=() u6=()
+    for h in ${hosts//,/ }; do
+      while read -r fam addr; do
+        [ -n "$fam" ] || continue
+        if [ "$fam" = 4 ]; then u4+=("$addr"); else u6+=("$addr"); fi
+      done < <(resolve "$h")
+    done
+    [ ${#u4[@]} -gt 0 ] && rules+=("meta skuid $uid ip daddr { $(IFS=,; echo "${u4[*]}") } tcp dport { $ports } accept comment \"$user $hosts\"")
+    [ ${#u6[@]} -gt 0 ] && rules+=("meta skuid $uid ip6 daddr { $(IFS=,; echo "${u6[*]}") } tcp dport { $ports } accept comment \"$user $hosts\"")
+  done < "$conf"
+  [ -n "$mode" ] || die "$conf: no 'mode enforce' or 'mode log' line"
+  [ ${#limited[@]} -gt 0 ] || die "$conf: no users listed"
+
+  local verdict="reject with icmpx admin-prohibited"; [ "$mode" = log ] && verdict=accept   # reject: fails at once
+  echo "# Built by egress-limits from $conf ($mode) on $(date '+%F %T')"
+  echo "table $TABLE"
+  echo "delete table $TABLE"
+  echo "table $TABLE {"
+  echo "  chain output {"
+  echo "    type filter hook output priority filter; policy accept;"
+  echo "    ct state established,related accept"
+  echo "    oif \"lo\" accept"
+  echo "    fib daddr type local accept"
+  local r; for r in "${rules[@]}"; do echo "    $r"; done
+  echo "    meta skuid { $(IFS=,; echo "${limited[*]}") } jump blocked"
+  echo "  }"
+  echo "  chain blocked {"
+  echo "    limit rate 10/minute burst 20 packets log prefix \"egress-limits: \" level warn flags skuid"
+  echo "    counter $verdict"
+  echo "  }"
+  echo "}"
+}
+
+cmd=${1:-}; conf=${2:-$CONFIG}
+[ "$(id -u)" -eq 0 ] || die "run as root"
+command -v nft >/dev/null || die "nft not found (apt install nftables)"
+case "$cmd" in
+  check)
+    out=$(build "$conf") || exit 1
+    nft -c -f - <<< "$out" || die "the rules do not load (nft -c)"
+    echo "$out" ;;
+  apply)
+    mkdir -p "$STATE" && chmod 700 "$STATE"
+    out=$(SAVE_HOSTS=1 build "$conf") || exit 1
+    nft -c -f - <<< "$out" || die "the rules do not load (nft -c): nothing changed"
+    nft -f - <<< "$out" || die "loading the rules failed: nothing changed"
+    printf '%s\n' "$out" > "$RULESET.tmp" && mv -f "$RULESET.tmp" "$RULESET"
+    echo "egress-limits: rules loaded ($(grep -o '(enforce)\|(log)' <<< "$out" | tr -d '()') mode)" ;;
+  boot)
+    if [ -s "$RULESET" ] && nft -f "$RULESET"; then
+      echo "egress-limits: rules from the last apply loaded"
+    else
+      # No saved rules: build without DNS (fixed IPs as listed, host names only from saved addresses) until 'apply' runs.
+      warn "no saved rules: host names are not resolved until the refresh runs"
+      out=$(RESOLVE_OFFLINE=1 build "$conf") && nft -f - <<< "$out" || die "could not load any rules"
+    fi ;;
+  status)
+    nft list table $TABLE 2>/dev/null || echo "egress-limits: table not loaded"
+    echo; echo "Last blocked connections:"
+    journalctl -k -g 'egress-limits: ' -n 20 --no-pager 2>/dev/null || true ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

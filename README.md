@@ -241,6 +241,7 @@ A timestamped log is written automatically to `/var/log/ubuntu_provision_<date>.
 | TCP TX Offload | Optionally disables TCP transmit offloading on the primary interface via a systemd oneshot service |
 | AppArmor | Optionally enables AppArmor, enforces available profiles, and sets installed services without profiles to complain mode |
 | Ubuntu Pro | If not attached, disables Ubuntu Pro background services to reduce noise |
+| Outbound limits | Limits where service users (nginx, the web app user, the backup user, Forgejo, Grafana, databases, Postfix, Wazuh agent) may connect: a starting `/etc/egress-limits.conf` is written from what is installed, loaded with `egress-limits` (nftables), at boot and refreshed daily. Start in `log` mode, then `enforce`. Controlled by `CONFIGURE_EGRESS`, `EGRESS_MODE`; see [Outbound limits](#outbound-limits) |
 | CIS Level 1 Hardening | Applies CIS Level 1 server benchmark controls: password policy (complexity, max age, history, lockout), PAM hardening (`nullok` removal, `pam_faillock`), account inactivity lock, umask `027`, `su` restricted to wheel group, system account shell lockdown, cron/at access control, SSH drop-in (ciphers, MACs, KEX, banner, `HostbasedAuthentication no`), sudo logfile, core dump disabling, additional sysctl hardening (ASLR, syncookies, martian logging, ICMP redirect, IPv6), kernel module blacklist (cramfs, hfs, hfsplus, jffs2, udf, usb-storage), `/dev/shm` mount options, journald→rsyslog forwarding, NTP configuration, session timeout (`TMOUT=900`), file integrity monitoring (AIDE, or Wazuh FIM if Wazuh is installed), and Postfix loopback-only binding. Controlled by `CONFIGURE_CIS_HARDENING`. |
 
 ### Software Installed (optional)
@@ -330,6 +331,7 @@ A timestamped log is written automatically to `/var/log/ubuntu_provision_<date>.
 | `usr/local/sbin/grant-backup-read`, `etc/systemd/system/grant-backup-read.{service,timer}` | Let the backup user read what the web app user's group can read in the web app folders, through ACLs; re-applied hourly. Installed when both a web app user and a backup user are set up; see [Users](#users) |
 | `usr/local/sbin/reboot-required-check` | Exit 1 and say why when the server needs a reboot (flag, newer installed kernel, needrestart). Used by the Monit `reboot-required` check and `upgrade-held-packages` (installed to `/usr/local/sbin`) |
 | `usr/local/sbin/notify-login` | Emails root when an account listed in `/etc/notify-login.conf` logs in over SSH (PAM `pam_exec`); installed for the emergency admin |
+| `usr/local/sbin/egress-limits`, `etc/systemd/system/egress-limits{,-refresh}.service`, `egress-limits-refresh.timer` | Outbound limits per user from `/etc/egress-limits.conf` (nftables table `inet egress_limits`), loaded at boot, host names refreshed daily; see [Outbound limits](#outbound-limits) |
 | `utils/migrate_users.sh` | Moves an existing server from one shared sudo account to the admin / web app user / backup user setup, in two runs that cannot lock you out; see [Users](#users) |
 | `utils/forgejo_secrets.sh` | Moves Forgejo's secrets out of `app.ini` into `/etc/forgejo/secrets` (one file each, `root:git` 640), so `app.ini` can be kept in git; see [Forgejo secrets](#forgejo-secrets) |
 | `utils/update_server_config.sh` | Safely re-applies the SSH hardening and the automatic-update settings on an existing server: backup, diff, test, rollback (see [Updating settings on existing servers](#updating-settings-on-existing-servers)) |
@@ -430,6 +432,8 @@ APPARMOR_ENABLE=y
 APPARMOR_ENFORCE=y
 CONFIGURE_MODULEJAIL=y
 CONFIGURE_CIS_HARDENING=y
+CONFIGURE_EGRESS=y
+EGRESS_MODE=log
 CREATE_HEALTHSCRIPT=y
 
 # Packages
@@ -793,6 +797,46 @@ sudo ubuntu_health_check.sh
 ```
 
 ---
+
+## Outbound limits
+
+A compromised service — the web app, Grafana, Forgejo, a database — usually tries to download tools, open a shell to an outside machine, or send data out. `egress-limits` stops that for the service users: each may only connect to the hosts and ports listed for it in `/etc/egress-limits.conf`. The rules go into their own nftables table (`inet egress_limits`, separate from ufw, inbound rules untouched). They're loaded at boot before the network comes up, and refreshed daily because host names are looked up again.
+
+```
+mode log                                   # or: enforce
+
+postfix     smtp.example.com      587      # mail relay
+wazuh       wazuh.example.com     1514,1515
+www-data    -                              # only this server
+example     api.example.com       443      # the web app calls an API
+grafana     db.internal           3306     # a data source on another host
+```
+
+- **Always allowed:** loopback (local MySQL/PostgreSQL/Valkey, DNS through 127.0.0.53), the server's own addresses, and replies on connections made *to* the server, so web, SSH and mail keep answering.
+- **Everything else for a listed user** is rejected at once and logged as `egress-limits: … UID=<n>` (at most 10 lines a minute). In `log` mode it's only logged.
+- **Not limited:** users that aren't listed, e.g. root, `_apt` (updates), `systemd-timesync`/`_chrony`, `livekit` (media to clients), and `wazuh` on a Wazuh server.
+- **Host names** are resolved when the rules are built. If a lookup fails later, the last known addresses are kept; a name that never resolved allows nothing.
+
+**What the provisioner does** (step 49c, `CONFIGURE_EGRESS=y`):
+- **Writes a starting config** from what is installed. Every service user that exists is listed. The mail relay comes from Postfix's `relayhost` and the Wazuh manager from `ossec.conf`; everything else gets only this server.
+- **Keeps an existing `/etc/egress-limits.conf`** as it is.
+- **Starts in `EGRESS_MODE`.** `log` is the default because it can't know what your web apps, nginx proxies or Grafana data sources connect to.
+
+**Rolling out:**
+1. Run in `log` mode for a while: `sudo egress-limits status`, or the health check's "Outbound limits" section, shows what would be blocked.
+2. Add the legitimate destinations to `/etc/egress-limits.conf`.
+3. Set `mode enforce`, then run `sudo egress-limits apply`.
+
+**Things to watch:**
+- **pip:** the web app user needs PyPI (`pypi.org,files.pythonhosted.org 443`, both on a shared CDN) unless packages are fetched by another user and installed offline. The Ternary setup's `install.sh` does that: fetched as `nobody`, installed with `PIP_NO_INDEX`.
+- **Postfix without a relay** delivers to any mail server on port 25, which a host list can't express, so it's left unlimited.
+
+```bash
+sudo egress-limits status                          # loaded rules with counters, last blocked connections
+sudo egress-limits check                           # build and test /etc/egress-limits.conf, change nothing
+sudo egress-limits apply                           # load it (atomically)
+journalctl -k -g 'egress-limits: ' --since today   # blocked connections; UID= is the user (getent passwd <n>)
+```
 
 ## Notes
 
