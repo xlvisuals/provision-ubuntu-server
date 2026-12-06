@@ -23,6 +23,8 @@ BACKUP_USER="%%USER_BACKUP_USERNAME%%"
 LIST=/etc/grant-backup-read.conf      # one folder per line
 
 fail() { echo "Error: $*" >&2; exit 1; }
+# Never stop without saying why (set -e exits silently otherwise)
+trap 'echo "Error: grant-backup-read stopped at line $LINENO: $BASH_COMMAND (exit $?)" >&2' ERR
 
 [[ $EUID -eq 0 ]] || fail "run with sudo"
 [[ "$APP_USER" != %%* && "$BACKUP_USER" != %%* ]] || fail "user names were not filled in at install time"
@@ -52,8 +54,10 @@ apply() {   # apply FOLDER (already checked)
   # Only what the group can read but others cannot (others' access needs no ACL). Never follows symlinks.
   find "$dir" -type d -perm -g=rx ! -perm -o=rx -print0 | xargs -0 -r setfacl -m "u:$BACKUP_USER:rx"
   find "$dir" -type f -perm -g=r  ! -perm -o=r  -print0 | xargs -0 -r setfacl -m "u:$BACKUP_USER:r"
+  # Report only (the ACLs are already set). '|| true': head stops reading after 20 lines, so with more private
+  # files find is killed by SIGPIPE, which pipefail would otherwise turn into a silent exit of the whole script.
   private=$(find "$dir" \( -type d ! -perm -g=rx ! -perm -o=rx \) -o \( -type f ! -perm -g=r ! -perm -o=r \) \
-            2>/dev/null | head -n 20)
+            2>/dev/null | head -n 20 || true)
   if [[ -n "$private" ]]; then
     echo "  $dir: private (no group read) - not readable by '$BACKUP_USER' (up to 20 shown):"
     echo "$private" | sed 's/^/    /'
