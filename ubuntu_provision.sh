@@ -4985,6 +4985,19 @@ ip_set_hash_net
 af_packet
 nfnetlink_queue
 nf_conntrack
+# egress-limits (step 49c; 'egress-limits modules' lists them): ct, fib, limit, log, reject
+nft_ct
+nft_fib
+nft_fib_inet
+nft_fib_ipv4
+nft_fib_ipv6
+nft_limit
+nft_log
+nf_log_syslog
+nft_reject
+nft_reject_inet
+nf_reject_ipv4
+nf_reject_ipv6
 EOF
         chmod 0644 /etc/modulejail/whitelist.conf || true
 
@@ -6503,6 +6516,22 @@ if [[ "$CONFIGURE_EGRESS" =~ ^[Yy]$ ]]; then
             chmod 644 /etc/egress-limits.conf
             echo "  Wrote /etc/egress-limits.conf (mode $EGRESS_MODE) for: $(awk '!/^[[:space:]]*(#|$)/ && $1 != "mode" {print $1}' /etc/egress-limits.conf | tr '\n' ' ')"
         fi
+        # A modulejail run from before this step may have blocked the modules the rules need: unblock only those, in every
+        # blacklist modulejail wrote (default modulejail-blacklist.conf, but -o can name it anything: "# modulejail" header)
+        MJ_MODS=$(/usr/local/sbin/egress-limits modules)
+        MJ_RE="^(install|blacklist)[[:space:]]+($(tr ' ' '|' <<< "$MJ_MODS"))([[:space:]]|\$)"
+        for MJ_FILE in /etc/modprobe.d/*.conf; do
+            [[ -f "$MJ_FILE" ]] && head -n 3 "$MJ_FILE" | grep -q '^# modulejail' || continue
+            install -d -m 0755 /etc/modulejail
+            for m in $MJ_MODS; do
+                grep -qxF "$m" /etc/modulejail/whitelist.conf 2>/dev/null || echo "$m" >> /etc/modulejail/whitelist.conf
+            done
+            grep -qE "$MJ_RE" "$MJ_FILE" || continue
+            install -d -m 700 /root/config-backup
+            cp -a "$MJ_FILE" "/root/config-backup/$(basename "$MJ_FILE").$(date +%F_%H%M%S)"
+            grep -vE "$MJ_RE" "$MJ_FILE" > "$MJ_FILE.tmp" && chmod 644 "$MJ_FILE.tmp" && mv -f "$MJ_FILE.tmp" "$MJ_FILE"
+            echo "  modulejail: unblocked the netfilter modules egress-limits needs in $MJ_FILE (added to /etc/modulejail/whitelist.conf)"
+        done
         if EGRESS_OUT=$(/usr/local/sbin/egress-limits apply 2>&1); then
             sed 's/^egress-limits: /  /' <<< "$EGRESS_OUT"
             systemctl enable --quiet egress-limits.service && systemctl enable --quiet --now egress-limits-refresh.timer

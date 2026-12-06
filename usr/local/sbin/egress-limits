@@ -6,6 +6,7 @@
 #   egress-limits  boot             load the rules saved by the last apply (no DNS needed); without them, build them
 #                                   without DNS: host names allow nothing until the refresh timer runs 'apply' (fail closed)
 #   egress-limits  status           show the loaded table with its counters, and the last blocked connections
+#   egress-limits  modules          list the kernel modules the rules need (keep them out of modulejail's blacklist)
 #
 # For each listed user: replies on connections made TO this server, loopback and this server's own addresses are always
 # allowed (so nginx, sshd, postfix keep answering; local MySQL, Valkey and DNS through 127.0.0.53 work). New outbound
@@ -43,6 +44,27 @@ resolve() {
   else
     warn "$host does not resolve and was never resolved: nothing is allowed to it"
   fi
+}
+
+# Kernel modules the rules use (ct, fib, limit, log, reject). With modulejail they must be on its whitelist:
+# a blocked module's modprobe "succeeds" without loading, and nft then fails with "No such file or directory".
+MODULES="nf_tables nf_conntrack nft_ct nft_fib nft_fib_inet nft_fib_ipv4 nft_fib_ipv6 nft_limit nft_log nf_log_syslog
+  nft_reject nft_reject_inet nf_reject_ipv4 nf_reject_ipv6"
+
+# load the modules; stop with the names of any that cannot be loaded (nothing is changed then)
+need_modules() {
+  local m builtin=/lib/modules/$(uname -r)/modules.builtin; local -a missing=()
+  for m in $MODULES; do
+    [ -d "/sys/module/$m" ] && continue
+    grep -qE "/$m\.ko(\.[a-z]+)?$" "$builtin" 2>/dev/null && continue
+    modprobe -q "$m" 2>/dev/null
+    [ -d "/sys/module/$m" ] || missing+=("$m")
+  done
+  [ ${#missing[@]} -eq 0 ] && return 0
+  echo "egress-limits: these kernel modules cannot be loaded: ${missing[*]}" >&2
+  grep -lE "^(install|blacklist) ($(IFS='|'; echo "${missing[*]}"))( |$)" /etc/modprobe.d/*.conf 2>/dev/null |
+    sed 's/^/egress-limits:   blocked in /' >&2
+  die "remove their install/blacklist lines from the file(s) above; for a modulejail file, also add them to /etc/modulejail/whitelist.conf (the install script does both)"
 }
 
 # build CONFIG: prints the complete nft script on stdout
@@ -101,8 +123,14 @@ build() {
 }
 
 cmd=${1:-}; conf=${2:-$CONFIG}
+case "$cmd" in
+  modules) echo $MODULES; exit 0 ;;
+esac
 [ "$(id -u)" -eq 0 ] || die "run as root"
 command -v nft >/dev/null || die "nft not found (apt install nftables)"
+case "$cmd" in
+  check|apply|boot) need_modules ;;
+esac
 case "$cmd" in
   check)
     out=$(build "$conf") || exit 1
@@ -127,5 +155,5 @@ case "$cmd" in
     nft list table $TABLE 2>/dev/null || echo "egress-limits: table not loaded"
     echo; echo "Last blocked connections:"
     journalctl -k -g 'egress-limits: ' -n 20 --no-pager 2>/dev/null || true ;;
-  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
