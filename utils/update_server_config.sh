@@ -152,7 +152,7 @@ valid_hour() { [[ "${1:-}" =~ ^([0-9]|1[0-9]|2[0-3])$ ]]; }
 # Directives this script owns in the drop-in (lower case). Any other directive in the file is kept.
 SSH_MANAGED="usepam permitrootlogin kbdinteractiveauthentication passwordauthentication permitemptypasswords
 maxstartups logingracetime maxauthtries pubkeyauthentication allowusers clientaliveinterval clientalivecountmax
-maxsessions allowtcpforwarding allowagentforwarding permittunnel tcpkeepalive x11forwarding ignorerhosts
+maxsessions allowtcpforwarding allowstreamlocalforwarding allowagentforwarding permittunnel tcpkeepalive x11forwarding ignorerhosts
 authenticationmethods printmotd loglevel banner hostbasedauthentication permituserenvironment ciphers macs
 kexalgorithms challengeresponseauthentication protocol"   # last two: obsolete names written by older versions
 
@@ -183,7 +183,8 @@ AllowUsers $1
 ClientAliveInterval 300
 ClientAliveCountMax 2
 MaxSessions 2
-AllowTcpForwarding yes
+AllowTcpForwarding local
+AllowStreamLocalForwarding local
 AllowAgentForwarding no
 PermitTunnel no
 TCPKeepAlive no

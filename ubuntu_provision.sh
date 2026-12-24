@@ -81,6 +81,9 @@ if [[ -z "${INSTALL_CPYTHON:-}" && -n "${INSTALL_CPYTHON314:-}" ]]; then
 fi
 [[ -z "${INSTALL_PYPY:-}" && -n "${INSTALL_PYPY311:-}" ]] && INSTALL_PYPY="$INSTALL_PYPY311"
 
+# ubuntu_provision.conf used to say INSTALL_WAZUH, which nothing read (now INSTALL_WAZUHAGENT)
+[[ -z "${INSTALL_WAZUHAGENT:-}" && -n "${INSTALL_WAZUH:-}" ]] && INSTALL_WAZUHAGENT="$INSTALL_WAZUH"
+
 # PyPy: the Python version (e.g. 3.12) comes from PYPY_FALLBACK_VERSION, so a new PyPy line only needs that value changed
 PYPY_PYVER=""
 [[ "${PYPY_FALLBACK_VERSION:-}" =~ ^pypy(3\.[0-9]+)-v[0-9]+(\.[0-9]+)+$ ]] && PYPY_PYVER="${BASH_REMATCH[1]}"
@@ -101,6 +104,32 @@ if [[ -n "${INSTALL_DEFAULT:-}" ]]; then
                DISABLE_TX_OFFLOAD CONFIGURE_MODULEJAIL CONFIGURE_CIS_HARDENING CONFIGURE_EGRESS \
                CONFIGURE_UBUNTU_PRO; do
         [[ -z "${!var:-}" ]] && printf -v "$var" "$INSTALL_DEFAULT"
+    done
+fi
+
+# Targeted run (INSTALL_DEFAULT=n): whatever the conf file does not name stays as it is, without a question.
+# Not for INSTALL_DEFAULT=y: these need further input (a name, a domain), so they are still asked.
+TARGETED_RUN=n
+TARGETED_USERS_NEEDED=""   # selected steps that write the user names into their config
+if [[ "${INSTALL_DEFAULT:-}" =~ ^[Nn] ]]; then
+    TARGETED_RUN=y
+    # "question:value" - a question is only answered 'n' here when its value is not in the conf file either
+    TARGETED_SKIP=(USER_CREATE_SUDO_USER:USER_SUDO_USER_USERNAME CHANGE_HOSTNAME:NEW_HOSTNAME
+                   INSTALL_LETSENCRYPT:LETSENCRYPT_DOMAIN INSTALL_CORAZA:INSTALL_CORAZA)
+    # SSH (AllowUsers), nginx (www-data's group), CIS (cron.allow, password ageing) and egress-limits build their config
+    # from the user names. Assuming "no such user" there could lock out the backup user or the emergency admin, so the
+    # user questions are still asked when one of these is selected and the conf file does not answer them.
+    [[ "${INSTALL_SSH:-}"             =~ ^[Yy]$ ]] && TARGETED_USERS_NEEDED+=" SSH"
+    [[ "${INSTALL_NGINX:-}"           =~ ^[Yy]$ ]] && TARGETED_USERS_NEEDED+=" nginx"
+    [[ "${CONFIGURE_CIS_HARDENING:-}" =~ ^[Yy]$ ]] && TARGETED_USERS_NEEDED+=" CIS-hardening"
+    [[ "${CONFIGURE_EGRESS:-}"        =~ ^[Yy]$ ]] && TARGETED_USERS_NEEDED+=" egress-limits"
+    if [[ -z "$TARGETED_USERS_NEEDED" ]]; then
+        TARGETED_SKIP+=(USER_CREATE_APP_USER:USER_APP_USERNAME USER_CREATE_BACKUP_USER:USER_BACKUP_USERNAME
+                        USER_CREATE_EMERGENCY_USER:USER_EMERGENCY_USERNAME)
+    fi
+    for pair in "${TARGETED_SKIP[@]}"; do
+        var="${pair%%:*}"; val="${pair#*:}"
+        [[ -z "${!var:-}" && -z "${!val:-}" ]] && printf -v "$var" 'n'
     done
 fi
 
@@ -203,7 +232,7 @@ save_config() {
     else
         config_output_file="provision_$(date +%F_%H%M%S).conf"
     fi
-    set | grep -E "^(INSTALL_|CONFIGURE_|CREATE_|MYSQL_|PG_|POSTFIX_|MONIT_|GRAFANA_|FORGEJO_|WAZUH_|NGINX_|APPARMOR_|AUTO_|DISABLE_|LVM_RESIZE_|SWAP_|TUNE_|UNINSTALL_|UPDATE_|USER_|HOLD_|HELD_|EXCLUDE_|PIN_|CURRENT_TIMEZONE|NEW_TIMEZONE|CHANGE_HOSTNAME|NEW_HOSTNAME|DB_EXTRA_|LETSENCRYPT_|LIVEKIT_|CPYTHON_|EGRESS_)" \
+    set | grep -E "^(INSTALL_|CONFIGURE_|CREATE_|MYSQL_|PG_|POSTFIX_|MONIT_|GRAFANA_|FORGEJO_|WAZUH_|NGINX_|APPARMOR_|AUTO_|DISABLE_|LVM_RESIZE_|SWAP_|TUNE_|UNINSTALL_|UPDATE_|USER_|HOLD_|HELD_|EXCLUDE_|PIN_|CURRENT_TIMEZONE|NEW_TIMEZONE|CHANGE_HOSTNAME|NEW_HOSTNAME|DB_EXTRA_|LETSENCRYPT_|LIVEKIT_|CPYTHON_|EGRESS_|VALKEY_)" \
         | grep -vE "PASSWORD|PASS|SECRET|TOKEN|MACHINE_ARCH|LIVEKIT_ROTATE_KEYS" \
         > $config_output_file
     echo "  Configuration parameters written to '$config_output_file'. "
@@ -961,6 +990,14 @@ fi
 
 echo ""
 echo "Configure installation options:"
+if [[ "$TARGETED_RUN" == "y" ]]; then
+    echo "  Targeted run (INSTALL_DEFAULT=n): whatever the config file does not name is left as it is."
+    if [[ -n "$TARGETED_USERS_NEEDED" && ( -z "$USER_CREATE_APP_USER" || -z "$USER_CREATE_BACKUP_USER" || -z "$USER_CREATE_EMERGENCY_USER" ) ]]; then
+        echo "  [!] The config of these steps is built from the user names:$TARGETED_USERS_NEEDED"
+        echo "      Name the EXISTING web app / backup / emergency users below: a user left out can lose its access."
+        echo "      To skip these questions, set the USER_* variables in the config file."
+    fi
+fi
 
 ## hostname
 prompt_if_unset CHANGE_HOSTNAME "Would you like to change the hostname? (y/n)" n "n"
@@ -1184,6 +1221,7 @@ prompt_if_unset INSTALL_IMAGEMAGICK "Would you like to $PROMPT_IMAGEMAGICK image
 
 # Python: one version from PYTHON_VERSIONS
 default_val="n"
+PY_PRESET="${INSTALL_CPYTHON:-}"   # answered by the config file (or INSTALL_DEFAULT): that answer is final
 prompt_if_unset INSTALL_CPYTHON "Would you like to install or reinstall Python ($PYTHON_VERSIONS)? (y/n)" n $default_val
 if [[ ! "$INSTALL_CPYTHON" =~ ^[Yy]$ ]]; then
     # Not (re)installing: offer it again when an installed version lacks venv or pipx
@@ -1195,7 +1233,9 @@ if [[ ! "$INSTALL_CPYTHON" =~ ^[Yy]$ ]]; then
             fi
         done
     done
-    if [[ -n "${PY_MISSING_FOR:-}" ]]; then
+    if [[ -n "${PY_MISSING_FOR:-}" && -n "$PY_PRESET" ]]; then
+        echo "  Not (re)installing Python $PY_MISSING_FOR (INSTALL_CPYTHON=$INSTALL_CPYTHON). Set INSTALL_CPYTHON=y to add what is missing."
+    elif [[ -n "${PY_MISSING_FOR:-}" ]]; then
         INSTALL_CPYTHON=""
         prompt_if_unset INSTALL_CPYTHON "  Would you like to reinstall Python $PY_MISSING_FOR? (y/n)" n $default_val
         [[ "$INSTALL_CPYTHON" =~ ^[Yy]$ && -z "${CPYTHON_VERSION:-}" ]] && CPYTHON_VERSION="$PY_MISSING_FOR"
@@ -1224,7 +1264,7 @@ fi
 default_val="n"
 prompt_if_unset INSTALL_NGINX "Would you like to $PROMPT_NGINX nginx? (y/n)" n $default_val
 if [[ "$INSTALL_NGINX" =~ ^[Yy]$ ]]; then
-  prompt_if_unset NGINX_WORKER_PROCESSES "  nginx worker processes?" n "$PROCESSOR_COUNT"
+  prompt_if_unset NGINX_WORKER_PROCESSES "  nginx worker processes? ('auto' = one per CPU core)" n "auto"
   prompt_if_unset INSTALL_CORAZA "  Build the Coraza WAF module for nginx? (compiles from source, takes several minutes; NOT activated, see README) (y/n)" n "n"
 fi
 
@@ -1336,6 +1376,19 @@ if [[ "$INSTALL_VALKEY" =~ ^[Yy]$ ]]; then
         VALKEY_PASSWORD=''
         echo "  Password must be at least 16 characters of letters, digits, '.', '_', '-' or '~'."
     done
+    # Not asked; set them in the .conf file when a server needs other values. An invalid value stops the script.
+    VALKEY_SAVE="${VALKEY_SAVE:-none}"             # none = never written to disk, or save points: "3600 1 300 100 60 10000"
+    VALKEY_MAXMEMORY="${VALKEY_MAXMEMORY:-100mb}"
+    VALKEY_POLICY="${VALKEY_POLICY:-allkeys-lru}"  # what to drop when the memory is full
+    if [[ ! "$VALKEY_SAVE" =~ ^(none|[1-9][0-9]*\ [1-9][0-9]*(\ [1-9][0-9]*\ [1-9][0-9]*)*)$ ]]; then
+        echo "  [!] VALKEY_SAVE='$VALKEY_SAVE' is not 'none' or pairs of <seconds> <changes> - aborting"; die
+    fi
+    if [[ ! "$VALKEY_MAXMEMORY" =~ ^[1-9][0-9]*(kb|mb|gb)$ ]]; then
+        echo "  [!] VALKEY_MAXMEMORY='$VALKEY_MAXMEMORY' is not a size such as 100mb - aborting"; die
+    fi
+    if [[ ! "$VALKEY_POLICY" =~ ^(noeviction|(allkeys|volatile)-(lru|lfu|random)|volatile-ttl)$ ]]; then
+        echo "  [!] VALKEY_POLICY='$VALKEY_POLICY' is not a Valkey eviction policy - aborting"; die
+    fi
 fi
 
 #if [[ "$ISINSTALLED_MYSQL" == "y" || "$ISINSTALLED_MARIADB" == "y" || "$ISINSTALLED_POSTGRESQL" == "y" ]]; then
@@ -1677,21 +1730,13 @@ if [[ "$INSTALL_MONIT" =~ ^[Yy]$ ]]; then
         done
         prompt_if_unset MONIT_ALERT_SENDER        "  Alert sender address"   n    "$MONIT_MAILSERVER_USERNAME"
     else
-        MONIT_MAILSERVER_HOST="localhost"
+        MONIT_MAILSERVER_HOST="127.0.0.1"
         MONIT_MAILSERVER_PORT="25"
         MONIT_MAILSERVER_USERNAME=""
         MONIT_MAILSERVER_PASSWORD=""
         prompt_if_unset MONIT_ALERT_SENDER        "  Alert sender address"   n    "monit@${POSTFIX_DOMAIN}"
     fi
-    prompt_if_unset MONIT_ADMIN_USERNAME      "  Monit admin username"   n    "admin"
-    while true; do
-        prompt_if_unset MONIT_ADMIN_PASSWORD "  Monit admin password"   secret
-        if [ "${#MONIT_ADMIN_PASSWORD}" -ge 4 ]; then
-            break
-        fi
-        MONIT_ADMIN_PASSWORD=''
-        echo "  Password is too short. Must be at least 4 characters."
-    done
+    # No admin login any more: the web interface is a Unix socket that only root and group sudo can open (monitrc)
     POSTFIX_ROOT_ALIAS="${POSTFIX_ROOT_ALIAS:-}"
     prompt_if_unset MONIT_ALERT_RECIPIENT     "  Alert recipient address" n $POSTFIX_ROOT_ALIAS
 fi
@@ -1995,7 +2040,20 @@ upg_held_re() {   # regex for apt-mark showhold, used to read today's hold state
 UPG_MANAGED=()
 for UPG_KEY in "${UPG_KEYS[@]}"; do upg_is_managed "$UPG_KEY" && UPG_MANAGED+=("$UPG_KEY"); done
 
-if [[ ${#UPG_MANAGED[@]} -gt 0 ]]; then
+# Targeted run without any setting for a level: keep today's exclusions / holds, do not ask. This must not become 'n':
+# 'n' clears the exclusion list and lifts the holds in step 49b.
+UU_KEEP=n; HLD_KEEP=n
+if [[ "$TARGETED_RUN" == "y" ]]; then
+    UU_KEEP=y; HLD_KEEP=y
+    [[ -n "${EXCLUDE_UNATTENDED:-}" ]] && UU_KEEP=n
+    [[ -n "${PIN_PACKAGES:-}" ]] && HLD_KEEP=n
+    for UPG_KEY in "${UPG_KEYS[@]}"; do
+        UPG_VAR="EXCLUDE_UNATTENDED_$UPG_KEY"; [[ -n "${!UPG_VAR:-}" ]] && UU_KEEP=n
+        UPG_VAR="HOLD_$UPG_KEY";               [[ -n "${!UPG_VAR:-}" ]] && HLD_KEEP=n
+    done
+fi
+
+if [[ ${#UPG_MANAGED[@]} -gt 0 && "$UU_KEEP" == "n" ]]; then
     # Each question defaults to today's state (or what the config file presets), so pressing Enter changes nothing.
     default_val=n
     for UPG_KEY in "${UPG_MANAGED[@]}"; do
@@ -2011,7 +2069,9 @@ if [[ ${#UPG_MANAGED[@]} -gt 0 ]]; then
             prompt_if_unset "EXCLUDE_UNATTENDED_$UPG_KEY" "  Exclude $(upg_label "$UPG_KEY") from unattended upgrades? (y/n)" n $default_val
         done
     fi
+fi
 
+if [[ ${#UPG_MANAGED[@]} -gt 0 && "$HLD_KEEP" == "n" ]]; then
     default_val=n
     for UPG_KEY in "${UPG_MANAGED[@]}"; do
         UPG_VAR="HOLD_$UPG_KEY"
@@ -2027,14 +2087,17 @@ if [[ ${#UPG_MANAGED[@]} -gt 0 ]]; then
         done
     fi
 fi
-: "${EXCLUDE_UNATTENDED:=n}"
-: "${PIN_PACKAGES:=n}"
+# When kept, the variables stay empty, so a config file saved by this run does not turn "keep" into "clear".
+if [[ "$UU_KEEP" == "y" ]];  then EXCLUDE_UNATTENDED=''; else : "${EXCLUDE_UNATTENDED:=n}"; fi
+if [[ "$HLD_KEEP" == "y" ]]; then PIN_PACKAGES='';       else : "${PIN_PACKAGES:=n}"; fi
 # Everything not asked about is 'n': not installed here, or the overall question was answered n.
 # Step 49b then takes it off the exclusion list / lifts its hold, and says so.
 HLD_ANY=n
 for UPG_KEY in "${UPG_KEYS[@]}"; do
     for UPG_VAR in "EXCLUDE_UNATTENDED_$UPG_KEY" "HOLD_$UPG_KEY"; do
-        if ! upg_is_managed "$UPG_KEY"; then
+        if [[ ( "$UPG_VAR" == EXCLUDE_* && "$UU_KEEP" == "y" ) || ( "$UPG_VAR" == HOLD_* && "$HLD_KEEP" == "y" ) ]]; then
+            printf -v "$UPG_VAR" ''
+        elif ! upg_is_managed "$UPG_KEY"; then
             printf -v "$UPG_VAR" 'n'
         elif [[ "$UPG_VAR" == EXCLUDE_* && ! "$EXCLUDE_UNATTENDED" =~ ^[Yy]$ ]] || [[ "$UPG_VAR" == HOLD_* && ! "$PIN_PACKAGES" =~ ^[Yy]$ ]]; then
             [[ "${!UPG_VAR:-n}" =~ ^[Yy]$ ]] && echo "  [!] $UPG_VAR=y ignored: the overall question for it was answered n"
@@ -2198,6 +2261,8 @@ fi
 echo "Install valkey?              : $INSTALL_VALKEY"
 if [[ "$INSTALL_VALKEY" =~ ^[Yy]$ ]]; then
   echo "  Valkey password            : (set, ${#VALKEY_PASSWORD} characters)"
+  echo "  Memory / when full         : $VALKEY_MAXMEMORY, $VALKEY_POLICY"
+  echo "  Written to disk            : $VALKEY_SAVE"
 fi
 echo "Install MySQL?               : $INSTALL_MYSQL"
 if [[ "$INSTALL_MYSQL" =~ ^[Yy]$ ]]; then
@@ -2262,15 +2327,13 @@ echo "Install Monit?               : $INSTALL_MONIT"
 if [[ "$INSTALL_MONIT" =~ ^[Yy]$ ]]; then
   echo "  Monit host name            : $MONIT_HOST_NAME"
   if [[ "$MONIT_USE_POSTFIX" =~ ^[Yy]$ ]]; then
-    echo "  Mail via               : Postfix (localhost:25)"
+    echo "  Mail via               : Postfix (127.0.0.1:25)"
   else
     echo "  Mail server host         : $MONIT_MAILSERVER_HOST"
     echo "  Mail server port         : $MONIT_MAILSERVER_PORT"
     echo "  Mail server username     : $MONIT_MAILSERVER_USERNAME"
     echo "  Mail server password     : ********"
   fi
-  echo "  Monit admin username       : $MONIT_ADMIN_USERNAME"
-  echo "  Monit admin password       : ********"
   echo "  Alert sender               : $MONIT_ALERT_SENDER"
   echo "  Alert recipient            : $MONIT_ALERT_RECIPIENT"
 fi
@@ -2354,8 +2417,16 @@ if [[ "$INSTALL_WAZUHAGENT" =~ ^[Yy]$ ]]; then
   echo "  Wazuh Manager              : $WAZUH_MANAGER"
   echo "  Wazuh Agent version        : $WAZUH_AGENT_VERSION"
 fi
-echo "Exclude from unattended?     : nginx=$EXCLUDE_UNATTENDED_NGINX valkey=$EXCLUDE_UNATTENDED_VALKEY mysql=$EXCLUDE_UNATTENDED_MYSQL mariadb=$EXCLUDE_UNATTENDED_MARIADB postgresql=$EXCLUDE_UNATTENDED_POSTGRESQL grafana=$EXCLUDE_UNATTENDED_GRAFANA"
-echo "Pin (also no manual upgrade)?: nginx=$HOLD_NGINX valkey=$HOLD_VALKEY mysql=$HOLD_MYSQL mariadb=$HOLD_MARIADB postgresql=$HOLD_POSTGRESQL grafana=$HOLD_GRAFANA"
+if [[ "$UU_KEEP" == "y" ]]; then
+  echo "Exclude from unattended?     : unchanged"
+else
+  echo "Exclude from unattended?     : nginx=$EXCLUDE_UNATTENDED_NGINX valkey=$EXCLUDE_UNATTENDED_VALKEY mysql=$EXCLUDE_UNATTENDED_MYSQL mariadb=$EXCLUDE_UNATTENDED_MARIADB postgresql=$EXCLUDE_UNATTENDED_POSTGRESQL grafana=$EXCLUDE_UNATTENDED_GRAFANA"
+fi
+if [[ "$HLD_KEEP" == "y" ]]; then
+  echo "Pin (also no manual upgrade)?: unchanged"
+else
+  echo "Pin (also no manual upgrade)?: nginx=$HOLD_NGINX valkey=$HOLD_VALKEY mysql=$HOLD_MYSQL mariadb=$HOLD_MARIADB postgresql=$HOLD_POSTGRESQL grafana=$HOLD_GRAFANA"
+fi
 if [[ -n "$HELD_UPDATE_MAIL_TO" ]]; then
   echo "  Notify about updates       : $HELD_UPDATE_MAIL_TO (reminder every $HELD_UPDATE_REMINDER_DAYS days, 0 = new versions only)"
 fi
@@ -2404,16 +2475,25 @@ fi
 echo ""
 echo "--- 3. Preparation ---"
 
+# Is any variable whose name matches the regex answered y/Y? Not 'set | grep -q': grep stops at the first match, 'set' then
+# dies of SIGPIPE, and with pipefail that reads as "nothing selected" - at random, and step 48 (config files) is skipped.
+any_selected() {   # any_selected NAME_REGEX
+    local v
+    for v in $(compgen -v | grep -E "$1" || true); do
+        [[ "${!v:-}" =~ ^[Yy]$ ]] && return 0
+    done
+    return 1
+}
 ANY_INSTALL_SET=
-if set | grep -qE "^INSTALL_[A-Z_]+=y$"; then
+if any_selected '^INSTALL_'; then
     ANY_INSTALL_SET=y
 fi
 ANY_CONFIGURE_SET=
-if set | grep -qE "^CONFIGURE_[A-Z_]+=y$"; then
+if any_selected '^CONFIGURE_'; then
     ANY_CONFIGURE_SET=y
 fi
 ANY_INSTALL_OR_CONFIGURE_SET=
-if set | grep -qE "^(INSTALL_|CONFIGURE_)[A-Z_]+=y$"; then
+if any_selected '^(INSTALL_|CONFIGURE_)'; then
     ANY_INSTALL_OR_CONFIGURE_SET=y
 fi
 
@@ -2656,7 +2736,7 @@ echo ""
 echo "--- 9. Install recommended tools ---"
 if [[ "$INSTALL_PACKAGES" =~ ^[Yy]$ ]]; then
     wait_for_apt
-    apt_install apt-file apt-show-versions apt-utils arping btop ca-certificates curl debsums dnsutils \
+    apt_install apt-file apt-show-versions apt-utils age arping btop ca-certificates curl debsums dnsutils \
           git git-lfs gnupg gnupg2 gpg iftop iotop iputils-ping jq lsb-release lsof mc micro mtr nano \
           ncdu ne needrestart net-tools nethogs nload nmap sqlite3 p7zip-full rsync sed socat sysstat \
           tmux traceroute tree speedtest-cli unattended-upgrades unzip update-notifier-common vim \
@@ -2866,7 +2946,8 @@ AllowUsers $SSH_ALLOW_USERS
 ClientAliveInterval 300
 ClientAliveCountMax 2
 MaxSessions 2
-AllowTcpForwarding yes
+AllowTcpForwarding local
+AllowStreamLocalForwarding local
 AllowAgentForwarding no
 PermitTunnel no
 TCPKeepAlive no
@@ -3014,7 +3095,8 @@ EOF
 vm.swappiness=10
 
 # File system
-fs.file-max=2097152
+fs.nr_open=1048576
+fs.file-max=16777216
 
 # set the restriction level for exposing kernel memory addresses
 kernel.kptr_restrict=2
@@ -5130,7 +5212,7 @@ if [[ "$ANY_INSTALL_SET" =~ ^[Yy]$ ]]; then
         echo "  Copying Nginx config files"
         if [[ -f $CONFIG_DIR/etc/nginx/nginx.conf ]]; then
             cp $CONFIG_DIR/etc/nginx/nginx.conf /etc/nginx/nginx.conf
-            NGINX_WORKER_PROCESSES=${NGINX_WORKER_PROCESSES:-$PROCESSOR_COUNT}
+            NGINX_WORKER_PROCESSES=${NGINX_WORKER_PROCESSES:-auto}
             NGINX_CLIENT_BODY_MAX_SIZE=${NGINX_CLIENT_BODY_MAX_SIZE:-20M}
             sed -i "s|%%NGINX_WORKER_PROCESSES%%|$NGINX_WORKER_PROCESSES|g" /etc/nginx/nginx.conf
             sed -i "s|%%NGINX_CLIENT_BODY_MAX_SIZE%%|$NGINX_CLIENT_BODY_MAX_SIZE|g" /etc/nginx/nginx.conf
@@ -5159,7 +5241,10 @@ if [[ "$ANY_INSTALL_SET" =~ ^[Yy]$ ]]; then
     if [[ "$INSTALL_VALKEY" =~ ^[Yy]$ && "$ISINSTALLED_VALKEY" == "y" ]]; then
         echo "  Copying Valkey config files"
         if [[ -f $CONFIG_DIR/etc/valkey/valkey.conf ]]; then
-            cp $CONFIG_DIR/etc/valkey/valkey.conf /etc/valkey/valkey.conf
+            install -m 640 -o root -g valkey $CONFIG_DIR/etc/valkey/valkey.conf /etc/valkey/valkey.conf
+            [[ "$VALKEY_SAVE" == "none" ]] && VALKEY_SAVE_VALUE="''" || VALKEY_SAVE_VALUE="$VALKEY_SAVE"
+            sed -i "s|%%VALKEY_SAVE%%|$VALKEY_SAVE_VALUE|; s|%%VALKEY_MAXMEMORY%%|$VALKEY_MAXMEMORY|; s|%%VALKEY_POLICY%%|$VALKEY_POLICY|" \
+                /etc/valkey/valkey.conf
         fi
         if [[ -f $CONFIG_DIR/etc/systemd/system/valkey-server.service.d/override.conf ]]; then
             # Keeps /etc/valkey read-only for valkey (see the comments in the file); applied by the restart below
@@ -5354,11 +5439,18 @@ EOF
 
         # generic - maps local user@hostname addresses to external FROM address
         HOSTNAME=$(hostname)
+        # Users mapped by an earlier run but not named in this one (e.g. INSTALL_DEFAULT=n) keep their mapping
+        GENERIC_OLD_USERS=$(sed -nE 's/^([a-z_][a-z0-9_-]*)@.*/\1/p' /etc/postfix/generic 2>/dev/null | sort -u || true)
         echo "root@${HOSTNAME}    $POSTFIX_FROM_ADDRESS" > /etc/postfix/generic
         echo "${USER_SUDO_USER_USERNAME}@${HOSTNAME}    $POSTFIX_FROM_ADDRESS" >> /etc/postfix/generic
         [[ -n "$USER_APP_USERNAME" ]]    && echo "${USER_APP_USERNAME}@${HOSTNAME}    $POSTFIX_FROM_ADDRESS" >> /etc/postfix/generic
         [[ -n "$USER_BACKUP_USERNAME" ]] && echo "${USER_BACKUP_USERNAME}@${HOSTNAME}    $POSTFIX_FROM_ADDRESS" >> /etc/postfix/generic
         [[ -n "$USER_EMERGENCY_USERNAME" ]] && echo "${USER_EMERGENCY_USERNAME}@${HOSTNAME}    $POSTFIX_FROM_ADDRESS" >> /etc/postfix/generic
+        for GENERIC_USER in $GENERIC_OLD_USERS; do
+            id "$GENERIC_USER" &>/dev/null || continue
+            grep -q "^${GENERIC_USER}@" /etc/postfix/generic && continue
+            echo "${GENERIC_USER}@${HOSTNAME}    $POSTFIX_FROM_ADDRESS" >> /etc/postfix/generic
+        done
         chmod 644 /etc/postfix/generic
         postmap /etc/postfix/generic
 
@@ -5378,14 +5470,15 @@ EOF
 
         if [[ -f $CONFIG_DIR/etc/monit/monitrc ]]; then
             cp $CONFIG_DIR/etc/monit/monitrc /etc/monit/monitrc
+            chmod 600 /etc/monit/monitrc   # before the mail password goes in
 
+            # Through the local Postfix: no login and no TLS on this hop (Postfix only has a self-signed certificate)
+            [[ "$MONIT_USE_POSTFIX" =~ ^[Yy]$ ]] && sed -i '/# mail-login$/d' /etc/monit/monitrc
             sed -i "s|%%MONIT_HOST_NAME%%|$MONIT_HOST_NAME|g"            /etc/monit/monitrc
             sed -i "s|%%MONIT_MAILSERVER_HOST%%|$MONIT_MAILSERVER_HOST|g"    /etc/monit/monitrc
             sed -i "s|%%MONIT_MAILSERVER_PORT%%|$MONIT_MAILSERVER_PORT|g"    /etc/monit/monitrc
             sed -i "s|%%MONIT_MAILSERVER_USERNAME%%|$MONIT_MAILSERVER_USERNAME|g" /etc/monit/monitrc
             sed -i "s|%%MONIT_MAILSERVER_PASSWORD%%|$MONIT_MAILSERVER_PASSWORD|g" /etc/monit/monitrc
-            sed -i "s|%%MONIT_ADMIN_USERNAME%%|$MONIT_ADMIN_USERNAME|g"      /etc/monit/monitrc
-            sed -i "s|%%MONIT_ADMIN_PASSWORD%%|$MONIT_ADMIN_PASSWORD|g"      /etc/monit/monitrc
             sed -i "s|%%MONIT_ALERT_SENDER%%|$MONIT_ALERT_SENDER|g"          /etc/monit/monitrc
             sed -i "s|%%MONIT_ALERT_RECIPIENT%%|$MONIT_ALERT_RECIPIENT|g"    /etc/monit/monitrc
         fi
@@ -5393,12 +5486,19 @@ EOF
         # Set strict permissions since monitrc contains credentials
         chmod 600 /etc/monit/monitrc
 
+        # The openssh-server check expects mode 600, as CIS hardening and the web app setup's install.sh make it
+        [[ -f /etc/ssh/sshd_config ]] && chmod 600 /etc/ssh/sshd_config
+
+        # Valkey's check used to be called valkey-server. The web app setup installs the same check as 'valkey', and
+        # Monit refuses its whole config when a check exists twice.
+        rm -f /etc/monit/conf-enabled/valkey-server /etc/monit/conf-available/valkey-server
+
         # Copy and link only the conf-available files for installed services
         for SERVICE in \
             "$( [[ "$ISINSTALLED_MYSQL"      == "y" ]] && echo mysql )" \
             "$( [[ "$ISINSTALLED_MARIADB"    == "y" ]] && echo mariadb )" \
             "$( [[ "$ISINSTALLED_NGINX"      == "y" ]] && echo nginx )" \
-            "$( [[ "$ISINSTALLED_VALKEY"     == "y" ]] && echo valkey-server )" \
+            "$( [[ "$ISINSTALLED_VALKEY"     == "y" ]] && echo valkey )" \
             "$( [[ "$ISINSTALLED_POSTGRESQL" == "y" ]] && echo postgresql )" \
             "$( [[ "$ISINSTALLED_MOSQUITTO"  == "y" ]] && echo mosquitto )" \
             "$( [[ "$ISINSTALLED_POSTFIX"    == "y" ]] && echo postfix )" \
@@ -5458,7 +5558,7 @@ EOF
             ["mysql"]="ISINSTALLED_MYSQL"
             ["mariadb"]="ISINSTALLED_MARIADB"
             ["nginx"]="ISINSTALLED_NGINX"
-            ["valkey-server"]="ISINSTALLED_VALKEY"
+            ["valkey"]="ISINSTALLED_VALKEY"
             ["postgresql"]="ISINSTALLED_POSTGRESQL"
             ["mosquitto"]="ISINSTALLED_MOSQUITTO"
             ["postfix"]="ISINSTALLED_POSTFIX"
@@ -5626,36 +5726,53 @@ EOF
     fi    
 
 
+    # Which services to test and restart: in a full run every installed one, in a targeted run (INSTALL_DEFAULT=n) only the
+    # selected ones - nothing changed for the others. Monit always: it remembers the checksums of the programs it watches,
+    # so without a restart it would stop monitoring a service that was just reinstalled.
+    restart_wanted() {   # restart_wanted KEY
+        local inst="ISINSTALLED_$1" sel="INSTALL_$1"
+        [[ "${!inst:-n}" == "y" ]] || return 1
+        [[ "$TARGETED_RUN" != "y" || "$1" == "MONIT" || "${!sel:-n}" =~ ^[Yy]$ ]]
+    }
+
     # Test the copied configs first. A failed test restores the snapshot and skips that restart.
     # (MariaDB, Valkey and the rest have no reliable offline config test and are restarted as before.)
     echo "  Testing configs before restarting"
     CFG_OK_MYSQL=y; CFG_OK_NGINX=y; CFG_OK_MONIT=y
     systemctl daemon-reload
-    if [[ "$ISINSTALLED_MYSQL" == "y" ]]; then
+    if restart_wanted MYSQL; then
         cfg_check MySQL /etc/mysql mysqld --validate-config || CFG_OK_MYSQL=n
     fi
-    if [[ "$ISINSTALLED_NGINX" == "y" ]]; then
+    if restart_wanted NGINX; then
         cfg_check nginx /etc/nginx nginx -t || CFG_OK_NGINX=n
     fi
-    if [[ "$ISINSTALLED_MONIT" == "y" ]]; then
+    if restart_wanted MONIT; then
         cfg_check Monit /etc/monit monit -t || CFG_OK_MONIT=n
     fi
 
     # Restart services to apply new configs
     echo "  Restarting services to apply configs"
-    [[ "$ISINSTALLED_MYSQL" == "y" && "$CFG_OK_MYSQL" == "y" ]] && systemctl restart mysql || true
-    [[ "$ISINSTALLED_MARIADB" == "y" ]]    && systemctl restart mariadb         || true
-    [[ "$ISINSTALLED_NGINX" == "y" && "$CFG_OK_NGINX" == "y" ]] && systemctl restart nginx || true
-    [[ "$ISINSTALLED_VALKEY" == "y" ]]     && systemctl restart valkey-server   || true
-    [[ "$ISINSTALLED_POSTGRESQL" == "y" ]] && systemctl restart postgresql      || true
-    [[ "$ISINSTALLED_POSTFIX" == "y" ]]    && systemctl restart postfix         || true
-    [[ "$ISINSTALLED_GRAFANA" == "y" ]]    && systemctl restart grafana-server  || true
-    [[ "$ISINSTALLED_FORGEJO" == "y" ]]    && systemctl restart forgejo         || true
-    [[ "$ISINSTALLED_MOSQUITTO" == "y" ]]  && systemctl restart mosquitto       || true
-    [[ "$ISINSTALLED_MONIT" == "y" && "$CFG_OK_MONIT" == "y" ]] && systemctl restart monit || true
-    [[ "$ISINSTALLED_WAZUHAGENT" == "y" ]] && systemctl restart wazuh-agent     || true
+    RESTART_KEPT=()   # installed, but left running as they are
+    for RESTART_ITEM in MYSQL:mysql MARIADB:mariadb NGINX:nginx VALKEY:valkey-server POSTGRESQL:postgresql POSTFIX:postfix \
+                        GRAFANA:grafana-server FORGEJO:forgejo MOSQUITTO:mosquitto MONIT:monit WAZUHAGENT:wazuh-agent; do
+        RESTART_KEY="${RESTART_ITEM%%:*}"; RESTART_UNIT="${RESTART_ITEM#*:}"
+        if restart_wanted "$RESTART_KEY"; then
+            RESTART_OK="CFG_OK_$RESTART_KEY"   # only set for the services with a config test
+            [[ "${!RESTART_OK:-y}" == "y" ]] || continue
+            echo "  Restarting $RESTART_UNIT"
+            systemctl restart "$RESTART_UNIT" || echo "  [!] $RESTART_UNIT did not restart - check: journalctl -u $RESTART_UNIT"
+        else
+            RESTART_INST="ISINSTALLED_$RESTART_KEY"
+            [[ "${!RESTART_INST:-n}" == "y" ]] && RESTART_KEPT+=("$RESTART_UNIT")
+        fi
+    done
     sleep 2
-    echo "  Services restarted"
+    if (( ${#RESTART_KEPT[@]} > 0 )); then
+        echo "  Not selected, so not restarted: ${RESTART_KEPT[*]}"
+        if [[ "$CONFIGURE_APPARMOR" =~ ^[Yy]$ ]]; then
+            echo "  [!] AppArmor profiles only apply to these once they are restarted: sudo systemctl restart <service>"
+        fi
+    fi
     if [[ "$CFG_OK_MYSQL$CFG_OK_NGINX$CFG_OK_MONIT" != "yyy" ]]; then
         echo "  [!] At least one config failed its test and was rolled back (see above). Snapshot: $CFG_BACKUP"
     fi
@@ -6313,16 +6430,19 @@ if [[ "$ANY_INSTALL_SET" =~ ^[Yy]$ ]]; then
     sysctl --system
 
     apt-get --fix-broken install || true
-    # Cleanup leftover config packages
+    # Cleanup leftover config packages. Not in a targeted run: they have nothing to do with the selected service.
     # apt-get autoremove -y ; apt-get -y purge $(dpkg --list | grep ^rc | awk '{ print $2; }')
     mapfile -t RC_PACKAGES < <(dpkg --list | awk '/^rc/ {print $2}')
-    if [ ${#RC_PACKAGES[@]} -gt 0 ]; then
+    if [[ "$TARGETED_RUN" == "y" ]]; then
+        echo "  Targeted run: no other packages are removed. To clean up: sudo apt autoremove"
+        [[ ${#RC_PACKAGES[@]} -eq 0 ]] || echo "  Configuration left by removed packages: ${RC_PACKAGES[*]}"
+    elif [ ${#RC_PACKAGES[@]} -gt 0 ]; then
         echo "  Purging leftover configuration packages: ${RC_PACKAGES[*]}"
         apt-get purge -y "${RC_PACKAGES[@]}" || true
     else
         echo "  No leftover config packages found."
     fi
-    apt-get -y autoremove || true
+    [[ "$TARGETED_RUN" == "y" ]] || apt-get -y autoremove || true
 
     echo "  Restarting unattended upgrades"
     restart_autoupdate
@@ -6361,12 +6481,15 @@ for UPG_KEY in "${UPG_KEYS[@]}"; do
         done
         UU_COUNT=$((UU_COUNT + 1))
         echo "  [V] $UPG_KEY excluded from unattended upgrades: ${UU_PATTERNS[$UPG_KEY]}"
-    elif uu_is_excluded "$UPG_KEY"; then
+    elif [[ "$UU_KEEP" == "n" ]] && uu_is_excluded "$UPG_KEY"; then
         echo "  [!] $UPG_KEY removed from the unattended-upgrades exclusion list as requested"
     fi
 done
 echo "};" >> "$UU_TMP"
-if (( UU_COUNT == 0 )); then
+if [[ "$UU_KEEP" == "y" ]]; then
+    rm -f "$UU_TMP"
+    echo "  Exclusions from unattended upgrades: kept as they are."
+elif (( UU_COUNT == 0 )); then
     rm -f "$UU_EXCLUDE_FILE" "$UU_TMP"
     echo "  No service excluded from unattended upgrades."
 elif apt-config -c "$UU_TMP" dump >/dev/null 2>&1; then
@@ -6394,7 +6517,9 @@ hld_installed_pkgs() {   # print installed packages matching the globs given as 
         dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' "$g" 2>/dev/null | awk '$1 == "ii" {print $2}' || true
     done | sort -u
 }
+[[ "$HLD_KEEP" == "y" ]] && echo "  Pinned (held) packages: kept as they are."
 for HLD_KEY in NGINX VALKEY MYSQL MARIADB POSTGRESQL GRAFANA; do
+    [[ "$HLD_KEEP" == "n" ]] || break
     HLD_VAR="HOLD_$HLD_KEY"
     # shellcheck disable=SC2086   # the globs are meant to be split into separate arguments
     mapfile -t HLD_PKGS < <(hld_installed_pkgs ${HLD_GLOBS[$HLD_KEY]})
@@ -6434,6 +6559,8 @@ elif [[ "$UPG_NEEDS_NOTICE" == "n" ]]; then
     rm -f /etc/systemd/system/apt-daily.service.d/held-package-updates.conf
     systemctl daemon-reload
     echo "  Nothing is excluded or pinned - no update notices needed."
+elif [[ -z "$HELD_UPDATE_MAIL_TO" && -s /etc/held-package-updates.conf ]]; then
+    echo "  Update notices for excluded/pinned packages: /etc/held-package-updates.conf kept as it is."
 else
     echo "  [!] Packages are excluded or pinned but no valid notice address was given - NO mail will be sent about pending updates."
 fi
@@ -6598,10 +6725,10 @@ echo "==========================================="
 echo ""
 echo "SSH config"
 echo "==========================================="
-# sudo sshd -T | egrep -i '^(UsePAM|PermitRootLogin|KbdInteractiveAuthentication|PasswordAuthentication|PermitEmptyPasswords|MaxStartups|LoginGraceTime|MaxAuthTries|PubkeyAuthentication|AllowUsers|ClientAliveInterval|ClientAliveCountMax|MaxSessions|AllowTcpForwarding|AllowAgentForwarding|PermitTunnel|TCPKeepAlive|X11Forwarding|IgnoreRhosts|AuthenticationMethods|PrintMotd) '
+# sudo sshd -T | egrep -i '^(UsePAM|PermitRootLogin|KbdInteractiveAuthentication|PasswordAuthentication|PermitEmptyPasswords|MaxStartups|LoginGraceTime|MaxAuthTries|PubkeyAuthentication|AllowUsers|ClientAliveInterval|ClientAliveCountMax|MaxSessions|AllowTcpForwarding|AllowStreamLocalForwarding|AllowAgentForwarding|PermitTunnel|TCPKeepAlive|X11Forwarding|IgnoreRhosts|AuthenticationMethods|PrintMotd) '
 # Fetch the active runtime configuration from sshd
 # Anchored (^...<space>): otherwise 'MaxStartups' also matches PerSourceMaxStartups, which has no rule.
-sudo sshd -T | egrep -i '^(UsePAM|PermitRootLogin|KbdInteractiveAuthentication|PasswordAuthentication|PermitEmptyPasswords|MaxStartups|LoginGraceTime|MaxAuthTries|PubkeyAuthentication|AllowUsers|ClientAliveInterval|ClientAliveCountMax|MaxSessions|AllowTcpForwarding|AllowAgentForwarding|PermitTunnel|TCPKeepAlive|X11Forwarding|IgnoreRhosts|AuthenticationMethods|PrintMotd) ' | \
+sudo sshd -T | egrep -i '^(UsePAM|PermitRootLogin|KbdInteractiveAuthentication|PasswordAuthentication|PermitEmptyPasswords|MaxStartups|LoginGraceTime|MaxAuthTries|PubkeyAuthentication|AllowUsers|ClientAliveInterval|ClientAliveCountMax|MaxSessions|AllowTcpForwarding|AllowStreamLocalForwarding|AllowAgentForwarding|PermitTunnel|TCPKeepAlive|X11Forwarding|IgnoreRhosts|AuthenticationMethods|PrintMotd) ' | \
 while read -r param value; do
     # Normalize parameter name to lowercase for easy matching
     param_lower=$(echo "$param" | tr '[:upper:]' '[:lower:]')
@@ -6639,7 +6766,7 @@ while read -r param value; do
             ;;
         # Pass-through rules: parameters that vary wildly by environment (like AllowUsers, MaxStartups, AllowTcpForwarding)
         # We default them to green if they exist, or you can customize their rules below
-        allowusers|maxstartups|allowtcpforwarding|authenticationmethods)
+        allowusers|maxstartups|allowtcpforwarding|allowstreamlocalforwarding|authenticationmethods)
             is_safe=true
             ;;
     esac
@@ -7323,7 +7450,7 @@ check_port "postgresql"     "5432"
 check_port "valkey-server"  "6379"
 check_port "mosquitto"      "1883"
 check_port "postfix"        "25"
-check_port "monit"          "2812"
+if [[ -S /run/monit.sock ]]; then echo "  monit: /run/monit.sock (no port; root and group sudo only)"; else check_port "monit" "2812"; fi
 check_port "grafana-server" "3000"
 check_port "forgejo"        "$(grep -oP '(?<=HTTP_PORT\s=\s)\d+' /etc/forgejo/app.ini 2>/dev/null || echo 3000)"
 check_port "webmin"         "10000"
@@ -7345,8 +7472,10 @@ smoke_skip() { echo "  [-] $1 (not installed)"; }
 smoke_http() {
     local label="$1" url="$2" expected="$3" extra_args="${4:-}"
     local code
-    # set -4 to use ipv4, since curl might use ipv6 otherwise which will fail for e.g. monit
-    code=$(curl -s -o /dev/null -w "%{http_code}" -4 $extra_args --max-time 5 "$url" 2>/dev/null || true)
+    # set -4 to use ipv4, since curl might use ipv6 otherwise which will fail for some services
+    local ipv="-4"
+    [[ "$extra_args" == *--unix-socket* ]] && ipv=""   # curl cannot combine -4 with a Unix socket
+    code=$(curl -s -o /dev/null -w "%{http_code}" $ipv $extra_args --max-time 5 "$url" 2>/dev/null || true)
     if [[ -z "$code" || "$code" == "000" ]]; then
         smoke_warn "$label: could not connect — is the service running?"
     elif [[ "$code" == "$expected" || ( "$code" =~ ^(200|301|302|401|403)$ && "$expected" == "ok" ) ]]; then
@@ -7396,7 +7525,11 @@ if systemctl is-active --quiet forgejo 2>/dev/null; then
 else smoke_skip "Forgejo"; fi
 
 if systemctl is-active --quiet monit 2>/dev/null; then
-    smoke_http "Monit" "http://localhost:2812" "401"
+    if [[ -S /run/monit.sock ]]; then
+        smoke_http "Monit" "http://localhost/" "200" "--unix-socket /run/monit.sock"
+    else
+        smoke_http "Monit" "http://localhost:2812" "401"   # set up before Monit moved to a socket
+    fi
 else smoke_skip "Monit"; fi
 
 if systemctl is-active --quiet webmin 2>/dev/null; then
@@ -7804,7 +7937,7 @@ echo ""
 echo "  SSH connect command with port forwards (localport:hostname:hostport):"
 SSH_CMD="  ssh"
 [[ "$ISINSTALLED_MOSQUITTO" =~ ^[Yy]$ ]]  && SSH_CMD="$SSH_CMD -L 11883:localhost:1883"
-[[ "$ISINSTALLED_MONIT" =~ ^[Yy]$ ]]      && SSH_CMD="$SSH_CMD -L 12812:localhost:2812"
+[[ "$ISINSTALLED_MONIT" =~ ^[Yy]$ ]]      && SSH_CMD="$SSH_CMD -L 12812:/run/monit.sock"
 [[ "$ISINSTALLED_GRAFANA" =~ ^[Yy]$ ]]    && SSH_CMD="$SSH_CMD -L 13000:localhost:3000"
 [[ "$ISINSTALLED_FORGEJO" =~ ^[Yy]$ ]]    && SSH_CMD="$SSH_CMD -L 1${FORGEJO_PORT}:localhost:${FORGEJO_PORT}"
 [[ "$ISINSTALLED_MYSQL" =~ ^[Yy]$ ]]      && SSH_CMD="$SSH_CMD -L 13306:localhost:3306"

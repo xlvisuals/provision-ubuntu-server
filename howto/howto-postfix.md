@@ -33,7 +33,7 @@ Run:
 sudo bash ubuntu_provision.sh /tmp/postfix.conf
 ```
 
-You will be prompted for `POSTFIX_RELAY_PASSWORD`.
+You will be prompted for `POSTFIX_RELAY_PASSWORD` and for the final confirmation, nothing else.
 
 ---
 

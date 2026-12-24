@@ -1,0 +1,16 @@
+# valkey. systemctl, not /etc/init.d or 'service' (works whether or not Ubuntu 26.04 still ships the init script)
+check process valkey with pidfile /var/run/valkey/valkey-server.pid
+  group cache
+  group valkey
+  start program = "/usr/bin/systemctl start valkey-server" with timeout 60 seconds
+  stop program  = "/usr/bin/systemctl stop valkey-server" with timeout 60 seconds
+  if failed host 127.0.0.1 port 6379 then restart
+  if totalmem > 500 Mb then alert
+  if cpu > 60% for 2 cycles then alert
+  if cpu > 98% for 5 cycles then restart
+  if 2 restarts within 2 cycles then alert
+  depend valkey_bin
+
+check file valkey_bin with path /usr/bin/valkey-server
+  group valkey
+  include /etc/monit/templates/rootbin

@@ -224,16 +224,20 @@ cat > /tmp/exclude.conf << 'EOF'
 INSTALL_DEFAULT=n
 USER_CREATE_SUDO_USER=n
 USER_USE_CURRENT_USERNAME=y
+EXCLUDE_UNATTENDED=y
+PIN_PACKAGES=y
 CREATE_HEALTHSCRIPT=y
 EOF
 sudo bash ubuntu_provision.sh /tmp/exclude.conf
 ```
 
-The script asks the two exclusion questions ("exclude packages from automatic
-(unattended) upgrades?" and "exclude packages from manual upgrades (pin)?") for
-the installed services. Pressing Enter keeps the current state. Set
-`EXCLUDE_UNATTENDED_*` / `HOLD_*` in the conf file to skip the questions; see
-`ubuntu_provision.conf`.
+For each installed service the script asks whether to exclude it from automatic
+(unattended) upgrades and whether to pin it (also skipped by a manual upgrade).
+Pressing Enter keeps the current state. Set `EXCLUDE_UNATTENDED_*` / `HOLD_*` in
+the conf file to skip the questions; see `ubuntu_provision.conf`.
+
+With `INSTALL_DEFAULT=n`, leaving out `EXCLUDE_UNATTENDED` or `PIN_PACKAGES` keeps
+that level as it is without asking; `n` clears it.
 
 ### Health check script and reboot detection
 

@@ -1662,7 +1662,7 @@ do_secrets() {
     [[ -f /var/ossec/etc/client.keys ]] && echo "- [ ] Wazuh agent key (/var/ossec/etc/client.keys): remove this agent on the manager (manage_agents -r <id>) and enroll the new server fresh; do not restore client.keys"
     [[ -f /var/ossec/etc/authd.pass ]] && echo "- [ ] Wazuh enrollment password (authd.pass): change it on the manager"
     [[ -f /etc/postfix/sasl_passwd ]] && echo "- [ ] SMTP relay account $(awk '{print $2}' /etc/postfix/sasl_passwd 2>/dev/null | cut -d: -f1 | head -1) (/etc/postfix/sasl_passwd): change the password at the mail provider; check its sent-mail log for spam"
-    [[ -f /etc/monit/monitrc ]] && echo "- [ ] Monit admin password and mail server password (/etc/monit/monitrc)"
+    [[ -f /etc/monit/monitrc ]] && echo "- [ ] Monit mail server password, and the admin password of older setups (/etc/monit/monitrc)"
     [[ -f /etc/forgejo/app.ini ]] && echo "- [ ] Forgejo app.ini secrets: SECRET_KEY, INTERNAL_TOKEN, [oauth2] JWT_SECRET, LFS_JWT_SECRET, [database] PASSWD (regenerate: forgejo generate secret ...)"
     [[ -d /var/lib/forgejo ]] && {
         echo "- [ ] Forgejo user passwords (force reset), personal access tokens, OAuth2 apps, 2FA if the database was readable"

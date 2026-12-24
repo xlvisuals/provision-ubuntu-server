@@ -40,10 +40,10 @@ echo "==========================================="
 echo ""
 echo "SSH config"
 echo "==========================================="
-# sudo sshd -T | egrep -i '^(UsePAM|PermitRootLogin|KbdInteractiveAuthentication|PasswordAuthentication|PermitEmptyPasswords|MaxStartups|LoginGraceTime|MaxAuthTries|PubkeyAuthentication|AllowUsers|ClientAliveInterval|ClientAliveCountMax|MaxSessions|AllowTcpForwarding|AllowAgentForwarding|PermitTunnel|TCPKeepAlive|X11Forwarding|IgnoreRhosts|AuthenticationMethods|PrintMotd) '
+# sudo sshd -T | egrep -i '^(UsePAM|PermitRootLogin|KbdInteractiveAuthentication|PasswordAuthentication|PermitEmptyPasswords|MaxStartups|LoginGraceTime|MaxAuthTries|PubkeyAuthentication|AllowUsers|ClientAliveInterval|ClientAliveCountMax|MaxSessions|AllowTcpForwarding|AllowStreamLocalForwarding|AllowAgentForwarding|PermitTunnel|TCPKeepAlive|X11Forwarding|IgnoreRhosts|AuthenticationMethods|PrintMotd) '
 # Fetch the active runtime configuration from sshd
 # Anchored (^...<space>): otherwise 'MaxStartups' also matches PerSourceMaxStartups, which has no rule.
-sudo sshd -T | egrep -i '^(UsePAM|PermitRootLogin|KbdInteractiveAuthentication|PasswordAuthentication|PermitEmptyPasswords|MaxStartups|LoginGraceTime|MaxAuthTries|PubkeyAuthentication|AllowUsers|ClientAliveInterval|ClientAliveCountMax|MaxSessions|AllowTcpForwarding|AllowAgentForwarding|PermitTunnel|TCPKeepAlive|X11Forwarding|IgnoreRhosts|AuthenticationMethods|PrintMotd) ' | \
+sudo sshd -T | egrep -i '^(UsePAM|PermitRootLogin|KbdInteractiveAuthentication|PasswordAuthentication|PermitEmptyPasswords|MaxStartups|LoginGraceTime|MaxAuthTries|PubkeyAuthentication|AllowUsers|ClientAliveInterval|ClientAliveCountMax|MaxSessions|AllowTcpForwarding|AllowStreamLocalForwarding|AllowAgentForwarding|PermitTunnel|TCPKeepAlive|X11Forwarding|IgnoreRhosts|AuthenticationMethods|PrintMotd) ' | \
 while read -r param value; do
     # Normalize parameter name to lowercase for easy matching
     param_lower=$(echo "$param" | tr '[:upper:]' '[:lower:]')
@@ -81,7 +81,7 @@ while read -r param value; do
             ;;
         # Pass-through rules: parameters that vary wildly by environment (like AllowUsers, MaxStartups, AllowTcpForwarding)
         # We default them to green if they exist, or you can customize their rules below
-        allowusers|maxstartups|allowtcpforwarding|authenticationmethods)
+        allowusers|maxstartups|allowtcpforwarding|allowstreamlocalforwarding|authenticationmethods)
             is_safe=true
             ;;
     esac
@@ -711,7 +711,7 @@ check_port "postgresql"     "5432"
 check_port "valkey-server"  "6379"
 check_port "mosquitto"      "1883"
 check_port "postfix"        "25"
-check_port "monit"          "2812"
+if [[ -S /run/monit.sock ]]; then echo "  monit: /run/monit.sock (no port; root and group sudo only)"; else check_port "monit" "2812"; fi
 check_port "grafana-server" "3000"
 check_port "forgejo"        "$(grep -oP '(?<=HTTP_PORT\s=\s)\d+' /etc/forgejo/app.ini 2>/dev/null || echo 3000)"
 check_port "webmin"         "10000"
@@ -733,8 +733,10 @@ smoke_skip() { echo "  [-] $1 (not installed)"; }
 smoke_http() {
     local label="$1" url="$2" expected="$3" extra_args="${4:-}"
     local code
-    # set -4 to use ipv4, since curl might use ipv6 otherwise which will fail for e.g. monit
-    code=$(curl -s -o /dev/null -w "%{http_code}" -4 $extra_args --max-time 5 "$url" 2>/dev/null || true)
+    # set -4 to use ipv4, since curl might use ipv6 otherwise which will fail for some services
+    local ipv="-4"
+    [[ "$extra_args" == *--unix-socket* ]] && ipv=""   # curl cannot combine -4 with a Unix socket
+    code=$(curl -s -o /dev/null -w "%{http_code}" $ipv $extra_args --max-time 5 "$url" 2>/dev/null || true)
     if [[ -z "$code" || "$code" == "000" ]]; then
         smoke_warn "$label: could not connect — is the service running?"
     elif [[ "$code" == "$expected" || ( "$code" =~ ^(200|301|302|401|403)$ && "$expected" == "ok" ) ]]; then
@@ -784,7 +786,11 @@ if systemctl is-active --quiet forgejo 2>/dev/null; then
 else smoke_skip "Forgejo"; fi
 
 if systemctl is-active --quiet monit 2>/dev/null; then
-    smoke_http "Monit" "http://localhost:2812" "401"
+    if [[ -S /run/monit.sock ]]; then
+        smoke_http "Monit" "http://localhost/" "200" "--unix-socket /run/monit.sock"
+    else
+        smoke_http "Monit" "http://localhost:2812" "401"   # set up before Monit moved to a socket
+    fi
 else smoke_skip "Monit"; fi
 
 if systemctl is-active --quiet webmin 2>/dev/null; then

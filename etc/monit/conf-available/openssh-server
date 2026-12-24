@@ -3,7 +3,6 @@
    group sshd
    start program = "/usr/bin/systemctl start ssh" with timeout 60 seconds
    stop  program = "/usr/bin/systemctl stop ssh" with timeout 60 seconds
-#   if failed host localhost port 22 with proto ssh then restart noalert ternary@xlvisuals.com
 #   if 5 restarts with 5 cycles then timeout
    depend on sshd_bin
 #   depend on sftp_bin
@@ -32,4 +31,5 @@
 
  check file sshd_rc with path /etc/ssh/sshd_config
    group sshd
-   include /etc/monit/templates/rootrc
+   # rootstrict (mode 600): ubuntu_provision.sh and the web app setup make sshd_config 600; rootrc expects 644
+   include /etc/monit/templates/rootstrict

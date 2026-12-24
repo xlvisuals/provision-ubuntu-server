@@ -19,7 +19,7 @@ user		= mysql
 pid-file	= /var/run/mysqld/mysqld.pid
 # socket	= /var/run/mysqld/mysqld.sock
 # port		= 3306
-# datadir	= /var/lib/mysqAl
+# datadir	= /var/lib/mysql
 
 skip-name-resolve
 
@@ -30,12 +30,11 @@ skip-name-resolve
 #
 # Instead of skip-networking the default is now to listen only on
 # localhost which is more compatible and is not less secure.
-# bind-address		= 0.0.0.0
-# mysqlx-bind-address	= 0.0.0.0
-
+# If other servers must reach it, add an address of this server ("127.0.0.1,10.0.0.5"), limit who can connect in the firewall
+# and set require_secure_transport = ON. Never 0.0.0.0. An address that is not on an interface here stops mysqld from starting.
 bind-address		= 127.0.0.1
 mysqlx-bind-address	= 127.0.0.1
-# Block LOAD DATA LOCAL INFILE (lets a client read files from the server via SQL).
+# No LOAD DATA LOCAL: a client (or an SQL injection) cannot make the server read the client's files.
 # Already the MySQL 8 default; set explicitly so a changed default cannot turn it on.
 local_infile		= 0
 #

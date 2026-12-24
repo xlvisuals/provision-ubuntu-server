@@ -4,7 +4,8 @@
 
 Monit monitors services and sends alerts when something goes wrong. It watches
 process state, port availability, file checksums, and resource usage. The web
-UI is available on port 2812 (localhost only — access via SSH port forward).
+UI is on the Unix socket `/run/monit.sock`, which only root and group sudo can
+open (access via SSH port forward). It has no TCP port and no password.
 
 Mail is routed through Postfix if installed, otherwise via a direct SMTP
 connection.
@@ -27,9 +28,6 @@ INSTALL_MONIT=y
 MONIT_USE_POSTFIX=y
 MONIT_ALERT_SENDER=monit@example.com
 MONIT_ALERT_RECIPIENT=admin@example.com
-MONIT_ADMIN_USERNAME=admin
-# Passwords will be prompted:
-# MONIT_ADMIN_PASSWORD=
 EOF
 ```
 
@@ -47,10 +45,8 @@ MONIT_MAILSERVER_PORT=587
 MONIT_MAILSERVER_USERNAME=monit@example.com
 MONIT_ALERT_SENDER=monit@example.com
 MONIT_ALERT_RECIPIENT=admin@example.com
-MONIT_ADMIN_USERNAME=admin
-# Passwords will be prompted:
+# Password will be prompted:
 # MONIT_MAILSERVER_PASSWORD=
-# MONIT_ADMIN_PASSWORD=
 EOF
 ```
 
@@ -60,19 +56,19 @@ Run:
 sudo bash ubuntu_provision.sh /tmp/monit.conf
 ```
 
-You will be prompted for the admin password (and mail password if not using Postfix).
+You will be prompted for the mail password if you do not use Postfix, and for the final confirmation.
 
 ---
 
 ## Access the web UI
 
-Monit's web UI is only accessible on localhost. Use an SSH port forward:
+Use an SSH port forward to the socket, as a user in group sudo:
 
 ```bash
-ssh -L 2812:localhost:2812 user@yourserver
+ssh -L 12812:/run/monit.sock user@yourserver
 ```
 
-Then open: http://localhost:2812
+Then open: http://127.0.0.1:12812
 
 ---
 

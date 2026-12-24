@@ -269,7 +269,7 @@ A timestamped log is written automatically to `/var/log/ubuntu_provision_<date>.
 | Package | Default Port | Notes |
 |---|---|---|
 | Webmin | 10000 | Not recommended: little benefit, leaks memory and needs frequent restarts (Monit restarts it, at the cost of alert noise). Installed via official `webmin-setup-repo.sh` |
-| Monit | 2812 | |
+| Monit | none | Web interface on the Unix socket `/run/monit.sock`, for root and group sudo only |
 | Grafana | 3000 | |
 | Forgejo | 3000 (3030 if Grafana also installed) | Self-hosted Git |
 
@@ -355,7 +355,6 @@ All files must sit in the same directory. The script uses its own location as th
 | Valkey                 | 6379 | blocked         |
 | Mosquitto              | 1883 | blocked         |
 | Postfix                | 25 | blocked         |
-| Monit                  | 2812 | blocked         |
 | Grafana                | 3000 | blocked         |
 | Forgejo (standalone)   | 3000 | blocked         |
 | Forgejo (with Grafana) | 3030 | blocked         |
@@ -393,7 +392,8 @@ MODULEJAIL_FALLBACK_VERSION=1.6.3
 FORGEJO_FALLBACK_PORT=3030
 
 # INSTALL_DEFAULT sets the default for all INSTALL_ and CONFIGURE_ variables
-# not explicitly set. Useful for targeted re-runs, e.g. just updating Postfix:
+# not explicitly set. With n, nothing else is asked either (hostname, extra users, pinned packages: unchanged).
+# Useful for targeted re-runs, e.g. just updating Postfix:
 # INSTALL_DEFAULT=n
 # INSTALL_POSTFIX=y
 
@@ -467,7 +467,7 @@ INSTALL_FAIL2BAN=y
 INSTALL_AUDITD=y
 INSTALL_IPBLOCK=y
 INSTALL_SURICATA=y
-INSTALL_WAZUH=y
+INSTALL_WAZUHAGENT=y
 
 # Fonts tuning
 INSTALL_MS_FONTS=y
@@ -531,10 +531,8 @@ MONIT_MAILSERVER_PORT=587
 MONIT_MAILSERVER_USERNAME=monit@example.com
 MONIT_ALERT_SENDER=monit@example.com
 MONIT_ALERT_RECIPIENT=admin@example.com
-MONIT_ADMIN_USERNAME=admin
 # Passwords intentionally omitted - will always be prompted:
 # MONIT_MAILSERVER_PASSWORD=
-# MONIT_ADMIN_PASSWORD=
 
 # Grafana
 GRAFANA_USE_POSTFIX=y
@@ -649,16 +647,24 @@ A `pg_hba.conf` template is also required at `etc/postgresql/pg_hba.conf`.
 | Placeholder | Value |
 |---|---|
 | `%%MONIT_HOST_NAME%%` | Automatically set from `hostname -f` |
-| `%%MONIT_MAILSERVER_HOST%%` | Mail server hostname (`localhost` if via Postfix) |
+| `%%MONIT_MAILSERVER_HOST%%` | Mail server hostname (`127.0.0.1` if via Postfix) |
 | `%%MONIT_MAILSERVER_PORT%%` | Mail server port (`25` if via Postfix) |
-| `%%MONIT_MAILSERVER_USERNAME%%` | Mail server username (empty if via Postfix) |
-| `%%MONIT_MAILSERVER_PASSWORD%%` | Mail server password (empty if via Postfix) |
-| `%%MONIT_ADMIN_USERNAME%%` | Monit web UI username |
-| `%%MONIT_ADMIN_PASSWORD%%` | Monit web UI password |
+| `%%MONIT_MAILSERVER_USERNAME%%` | Mail server username (line removed if via Postfix) |
+| `%%MONIT_MAILSERVER_PASSWORD%%` | Mail server password (line removed if via Postfix) |
 | `%%MONIT_ALERT_SENDER%%` | Alert sender address |
 | `%%MONIT_ALERT_RECIPIENT%%` | Alert recipient address |
 
-`monitrc` is set to `chmod 600` since it contains plaintext credentials.
+`monitrc` is set to `chmod 600` since it can contain the mail password. The web interface has no password and no TCP port: it is the Unix socket `/run/monit.sock`, which only root and group sudo can open. From your computer: `ssh -L 12812:/run/monit.sock <admin>@<server>`, then http://127.0.0.1:12812.
+
+### Valkey (`etc/valkey/valkey.conf`)
+
+| Placeholder | Value |
+|---|---|
+| `%%VALKEY_SAVE%%` | `VALKEY_SAVE`: `none` (default, never written to disk) or save points such as `3600 1 300 100 60 10000` |
+| `%%VALKEY_MAXMEMORY%%` | `VALKEY_MAXMEMORY`, default `100mb` |
+| `%%VALKEY_POLICY%%` | `VALKEY_POLICY`, what to drop when the memory is full, default `allkeys-lru` |
+
+The three are not asked; set them in the conf file. The password is in its own file, `/etc/valkey/valkey-auth.conf`; Valkey does not start without it.
 
 ### Grafana (`etc/grafana/grafana.ini`)
 
@@ -847,11 +853,17 @@ journalctl -k -g 'egress-limits: ' --since today   # blocked connections; UID= i
 - **MySQL / MariaDB root logins:** root gets the same password for `localhost` and for `127.0.0.1`. `skip-name-resolve` is set in the shipped config, so a TCP login from `127.0.0.1` (an SSH tunnel to port 3306, MySQL Workbench) does not match `root@localhost`. Both accounts are loopback-only; every other `root@<host>` is removed. The `127.0.0.1` account is not changed if you later change root's password, so change both (`ALTER USER ... @'localhost'` and `@'127.0.0.1'`). IPv6 loopback (`::1`) is not added.
 - **MySQL / MariaDB health check user:** a passwordless `healthcheck@localhost` user with SELECT-only access is created during installation. The health check script uses this user for connection tests — no root credentials are stored anywhere in the health check script.
 - **curl and IPv6:** on Ubuntu 26.04, curl prefers IPv6 when connecting to `localhost`. The health check smoke tests use `curl -4` to force IPv4, ensuring consistent behaviour regardless of how `localhost` resolves on the system.
-- **Idempotent-friendly:** the script detects already-installed services and prompts to `reinstall` rather than blindly overwriting. On re-runs, services that were skipped are still detected as installed and their configs updated.
-- **`INSTALL_DEFAULT`:** set this in the conf file to apply a default `y` or `n` to all `INSTALL_` and `CONFIGURE_` variables not explicitly set. Useful for targeted re-runs — e.g. `INSTALL_DEFAULT=n` with `INSTALL_POSTFIX=y` to update only Postfix.
+- **Idempotent-friendly:** the script detects already-installed services and prompts to `reinstall` rather than blindly overwriting. On re-runs, services that were skipped keep their config. A full run restarts every installed service at the end; a targeted run (`INSTALL_DEFAULT=n`) only the selected ones.
+- **`INSTALL_DEFAULT`:** set this in the conf file to apply a default `y` or `n` to all `INSTALL_` and `CONFIGURE_` variables not explicitly set. Useful for targeted re-runs — e.g. `INSTALL_DEFAULT=n` with `INSTALL_POSTFIX=y` to update only Postfix. With `n` the script only asks for what the selected services still need (passwords, missing settings) and for the final confirmation:
+  - The hostname is not changed, no users are created, and there is no question about Let's Encrypt or about reinstalling Python because `venv` or `pipx` is missing.
+  - Packages excluded from unattended upgrades or pinned stay as they are. `EXCLUDE_UNATTENDED=n` / `PIN_PACKAGES=n` in the conf file clears them; `y` asks per service.
+  - Only the selected services are restarted, plus Monit, which has to learn the checksums of reinstalled programs. The script lists the ones it left running.
+  - No other packages are removed: `apt autoremove` and purging the configuration of removed packages only happen in a full run.
+  - Exception: SSH, nginx, CIS hardening and egress-limits build their config from the user names. If one of them is selected, the web app, backup and emergency user questions are still asked unless the conf file answers them (`USER_CREATE_APP_USER`, `USER_CREATE_BACKUP_USER`, `USER_CREATE_EMERGENCY_USER` and the names), because a user left out can lose its access.
+  - A question is also still asked when the conf file has its value but not the answer, e.g. `NEW_HOSTNAME` without `CHANGE_HOSTNAME`.
 - **SSH lockout prevention:** if you choose to harden SSH, the script requires a valid public key before proceeding — it will abort rather than risk locking you out. Every SSH restart is preceded by `sshd -t`; if the config is rejected, sshd is not restarted and the script stops.
 - **Reboot detection:** `/var/run/reboot-required` alone is not reliable. Only `update-notifier-common`'s kernel hook writes it, and that package is missing on minimized installs (the script now installs it with the recommended tools). The flag is also gone after any reboot, even one that booted the old kernel again. The health check, the Monit `reboot-required` check and `upgrade-held-packages` therefore also compare the running kernel (`uname -r`) with the newest installed kernel of the same flavour, and ask needrestart. Unattended-upgrades' automatic reboot still only looks at the flag, so `utils/update_server_config.sh` offers to install `update-notifier-common` when you turn automatic reboot on.
-- **SSH settings:** besides key-only login, the hardened drop-in sets `ClientAliveInterval 300` with `ClientAliveCountMax 2` (dead sessions are dropped after about 10 minutes; `TCPKeepAlive no` is intended, the client-alive messages replace it), `KbdInteractiveAuthentication no` (the current name for `ChallengeResponseAuthentication`), `AllowAgentForwarding no` and `PermitTunnel no`. `AllowTcpForwarding yes` stays for SSH tunnels to MySQL, Forgejo and the like.
+- **SSH settings:** besides key-only login, the hardened drop-in sets `ClientAliveInterval 300` with `ClientAliveCountMax 2` (dead sessions are dropped after about 10 minutes; `TCPKeepAlive no` is intended, the client-alive messages replace it), `KbdInteractiveAuthentication no` (the current name for `ChallengeResponseAuthentication`), `AllowAgentForwarding no` and `PermitTunnel no`. `AllowTcpForwarding local` and `AllowStreamLocalForwarding local` allow SSH tunnels to the server (`ssh -L`: MySQL, Forgejo, the Monit socket) but not from the server back out (`ssh -R`).
 - **Config test and rollback:** before step 48 copies any config, `/etc/nginx`, `/etc/mysql` and `/etc/monit` are copied to `/root/config-backup/provision_<timestamp>/` (mode 700). Before the services are restarted, `nginx -t`, `mysqld --validate-config` and `monit -t` are run; a failing service gets its folder restored from that copy and is not restarted, so it keeps running on its previous config. MariaDB, Valkey and the other services have no reliable offline test and are restarted as before.
 - **nginx catch-all site:** `etc/nginx/sites-available/default` replaces the package's default site. Requests whose Host / SNI is not one of the server's `server_name`s get no answer: port 80 closes the connection (`return 444`), port 443 refuses the TLS handshake (`ssl_reject_handshake`), so scanners never see `/var/www/html` or the certificate of your first TLS site. Its `[::]` listeners are removed when IPv6 is disabled. The health check expects these closed connections and tests each enabled Let's Encrypt site by its own name.
 - **Valkey:** `valkey-server.service.d/override.conf` removes the packaged unit's write access to `/etc/valkey` (`ReadWriteDirectories=-/etc/valkey`, only needed for cluster mode), so a client with the password cannot use `CONFIG SET dir` / `CONFIG REWRITE` to change `valkey.conf` or `valkey-auth.conf`. Data, log and runtime folders stay writable.
