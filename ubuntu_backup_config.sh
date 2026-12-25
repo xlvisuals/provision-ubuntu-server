@@ -13,7 +13,7 @@
 
 REQUIRED_PATHS=(
     "/etc/login.defs" "/etc/sysctl.conf" "/etc/security/limits.conf" 
-    "/etc/rsyslog.d/20-ufw.conf" "/etc/ssh" "/etc/ufw" "/etc/cron.d" "/etc/crontab" 
+    "/etc/rsyslog.d/20-ufw.conf" "/etc/ssh" "/etc/ufw" "/etc/cron.d" "/etc/crontab" "/var/spool/cron" 
     "/etc/logrotate.d" "/etc/passwd" "/etc/group" "/etc/shadow" "/etc/sudoers" 
     "/etc/sudoers.d/" "/etc/apt/sources.list.d" "/etc/apt/sources.list" 
     "/usr/share/keyrings" "/etc/apt/keyrings" "/etc/apt/trusted.gpg"
@@ -35,6 +35,7 @@ REQUIRED_PATHS=(
 )
 
 cd "${0%/*}" || exit
+umask 077      # the archive holds password hashes, private keys and passwords: for its owner only
 
 if [[ $EUID -ne 0 ]]; then
    echo "This script must be run as root (sudo)."
@@ -48,13 +49,12 @@ if [[ $BACKUPNAME == '' ]]; then
     BACKUPNAME="$LOCAL_IP"
 fi
 
-BACKUP_DIR="/tmp/server_backup"
+# A new folder every time, only for root: a fixed name in /tmp could be prepared by another user
+BACKUP_DIR=$(mktemp -d /root/.server_backup.XXXXXX) || { echo "Could not create a temporary folder."; exit 1; }
+trap 'rm -rf -- "$BACKUP_DIR"' EXIT
 FILES_DIR="$BACKUP_DIR/files"
 CONF_ARCHIVE="ubuntu_config_${BACKUPNAME}_$(date +%F_%H%M%S).tar.gz"
 
-if [[ "$FILES_DIR" != '/' ]]; then
-    rm -rf "$FILES_DIR"
-fi
 mkdir -p "$FILES_DIR"
 
 
@@ -68,7 +68,13 @@ dpkg --get-selections > "$FILES_DIR/package_list.txt"
 for path in "${REQUIRED_PATHS[@]}"; do
     if [ -e "$path" ]; then
         echo "[*] Copying $path..."
-        cp -a --parents "$path" "$FILES_DIR/"
+        if [[ "$path" == *.db ]] && command -v sqlite3 >/dev/null; then
+            # A plain copy of a database in use can be damaged: let sqlite make it
+            mkdir -p "$FILES_DIR$(dirname "$path")"
+            sqlite3 -cmd ".timeout 10000" "$path" ".backup '$FILES_DIR$path'" || rm -f -- "$FILES_DIR$path"
+        else
+            cp -a --parents "$path" "$FILES_DIR/"
+        fi
     else
         echo "[!] Warning: $path not found."
     fi
@@ -103,8 +109,8 @@ done
 # 4. Packaging
 if [ $MISSING -eq 0 ]; then
     echo "[V] Total missing items: $MISSING"
-    tar -czf "$CONF_ARCHIVE" -C "$FILES_DIR" .
-    chown $SUDO_USER:$SUDO_USER "$CONF_ARCHIVE"
+    tar -czf "$CONF_ARCHIVE" -C "$FILES_DIR" . || { echo "[X] Could not create $CONF_ARCHIVE"; rm -f -- "$CONF_ARCHIVE"; exit 1; }
+    [[ -z "${SUDO_USER:-}" ]] || chown "$SUDO_USER:" "$CONF_ARCHIVE"
     echo "[V] Success! Backup saved to: $CONF_ARCHIVE"
 else
     echo "[!] Total missing items: $MISSING"
@@ -112,8 +118,4 @@ else
     exit 1
 fi
 
-# 5. Remove temporary files dir
-if [[ "$FILES_DIR" != '/' ]]; then
-    rm -rf "$FILES_DIR"
-    echo "[V] Removed temporary files."
-fi
+# 5. The temporary folder is removed by the trap above

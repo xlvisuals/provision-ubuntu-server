@@ -11,7 +11,7 @@
 #   --admin NAME    admin user (created when missing)           default: <you>-root, or you when your name ends in -root
 #   --app NAME      web app user (normally the old shared account) default: you, or <you> without -root
 #   --backup NAME   backup user, or 'none'                       default: <web app user>-backup
-#   --app-ssh       keep SSH login for the web app user (default: no; the admin uses 'sudo -iu <web app user>')
+#   --app-ssh       keep SSH login for the web app user (default: no; the admin uses the alias 'app')
 #   --emergency NAME  an emergency admin for someone else (e.g. a client's fallback if you are unavailable):
 #                   kept in sudo and AllowUsers, never locked by password ageing, root gets an email at each login
 #   --yes           do not ask for confirmation (passwords and a missing SSH key are still asked)
@@ -26,7 +26,9 @@
 #      has are listed. This step only happens when the admin has a password, an SSH key sshd accepts, and sudo.
 # Run as root without sudo (console), both steps happen in one run when the admin is already ready.
 #
-# Also: sudoers for the admin (password-free only 'apt-get update'), the health check moves
+# The web app user's login shell is not changed: the command to remove it is shown at the end of the last run.
+#
+# Also: the alias 'app' for the admin (a shell as the web app user), sudoers for the admin (password-free only 'apt-get update'), the health check moves
 # to /usr/local/sbin (root-owned), AllowUsers gets Forgejo's git account when Forgejo is installed, www-data joins
 # the web app user's group, cron.allow/at.allow, Postfix generic map, the Monit password-expiry check, and
 # grant-backup-read (+ hourly timer) so the backup user can read the web app folders.
@@ -170,6 +172,46 @@ nosudo_user() {   # nosudo_user NAME HOME_MODE
     fi
 }
 
+# Alias 'app' for the admin: a shell as the web app user, also when that user has no login shell ('sudo -i' needs one).
+# An 'app' alias that is already there is left alone. Keep in sync with ubuntu_provision.sh.
+setup_app_alias() {   # setup_app_alias ADMIN APP_USER
+    local admin="$1" app="$2" home f line
+    home=$(getent passwd "$admin" | cut -d: -f6)
+    f="$home/.bash_aliases"
+    line="alias app='sudo -Hu $app bash -c \"cd; exec bash -l\"'"
+    [[ -n "$home" && -d "$home" ]] || { echo "  [!] $admin has no home folder - no 'app' alias"; return 0; }
+    if grep -qsxF -- "$line" "$f" "$home/.bashrc"; then return 0; fi
+    if grep -qsE '^[[:space:]]*alias[[:space:]]+app=' "$f" "$home/.bashrc"; then
+        echo "  $admin already has another 'app' alias: left as it is"
+        return 0
+    fi
+    # Written as the admin, not as root: it is a file in the admin's own home
+    if runuser -u "$admin" -- sh -c 'printf "%s\n" "$2" >> "$1"' sh "$f" "$line"; then
+        echo "  Alias for $admin: 'app' opens a shell as $app (from the next login)"
+        grep -qs 'bash_aliases' "$home/.bashrc" || echo "  [!] $home/.bashrc does not read .bash_aliases: the alias does not work yet"
+    else
+        echo "  [!] Could not write $f - no 'app' alias"
+    fi
+}
+
+# The web app user needs no login shell without SSH login. One that has a shell keeps it: only the command is shown,
+# because older deploy scripts may use 'sudo -i' or 'su -', which stop working without it.
+report_app_shell() {   # report_app_shell APP_USER ALLOW_SSH(y/n)
+    local app="$1" ssh="$2" shell
+    shell=$(getent passwd "$app" | cut -d: -f7)
+    case "$shell" in
+        */nologin|*/false)
+            if [[ "$ssh" =~ ^[Yy]$ ]]; then
+                echo "  [!] $app may log in over SSH but has no login shell. To give it one: sudo usermod -s /bin/bash $app"
+            fi ;;
+        *)
+            if [[ ! "$ssh" =~ ^[Yy]$ ]]; then
+                echo "  $app has a login shell (${shell:-unknown}) it does not need. When no script uses 'sudo -iu $app' or 'su - $app':"
+                echo "      sudo usermod -s /usr/sbin/nologin $app"
+            fi ;;
+    esac
+}
+
 # ---- users -------------------------------------------------------------------------------------------
 
 if [[ "$RUNNER" != "root" ]]; then
@@ -259,6 +301,7 @@ if [[ "$(ssh_usable_keys "$ADMIN")" -lt 1 ]]; then
     [[ "$(ssh_usable_keys "$ADMIN")" -ge 1 ]] || fail "$ADMIN has no SSH key sshd would accept - nothing else changed"
 fi
 echo "  $ADMIN: sudo, password set, $(ssh_usable_keys "$ADMIN") SSH key(s)"
+setup_app_alias "$ADMIN" "$APP"
 
 if [[ -n "$BACKUP" ]]; then
     echo ""
@@ -486,7 +529,8 @@ if [[ "$FINAL" == n ]]; then
     echo "  1. In a NEW window:  ssh $ADMIN@<this server>   then   sudo -v"
     echo "  2. As $ADMIN:  sudo $REPO_DIR/utils/migrate_users.sh --admin $ADMIN --app $APP --backup ${BACKUP:-none}$([[ "$APP_SSH" == y ]] && echo " --app-ssh")"
 else
-    echo "  '$APP' has no sudo$([[ "$APP_SSH" == y ]] || echo " and no SSH login") now. Use:  sudo -iu $APP"
+    echo "  '$APP' has no sudo$([[ "$APP_SSH" == y ]] || echo " and no SSH login") now. For a shell as $APP, log in as $ADMIN again and type:  app"
+    report_app_shell "$APP" "$APP_SSH"
     echo "  Restarting its services needs the admin, or a rule like this in /etc/sudoers.d/$APP-services:"
     echo "      $APP ALL=(root) NOPASSWD: /usr/bin/systemctl restart <its unit>.service"
 fi

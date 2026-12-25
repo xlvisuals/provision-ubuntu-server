@@ -2,7 +2,7 @@
 #
 # UBUNTU 24.04 and 26.04 SERVER PROVISIONING SCRIPT
 # by Axel Busch + Claude
-# 05 December 2026
+# 26 December 2026
 # -----------------------------------------------------------------------------------------
 #
 # Usage: sudo bash ubuntu_provision.sh [ubuntu_provision.conf]
@@ -483,6 +483,46 @@ setup_nosudo_user() {   # setup_nosudo_user NAME HOME_MODE
     fi
     chage --mindays 0 --maxdays -1 --inactive -1 --expiredate -1 "$u"
     chmod "$mode" "/home/$u"
+}
+
+# Alias 'app' for the admin: a shell as the web app user, also when that user has no login shell ('sudo -i' needs one).
+# An 'app' alias that is already there is left alone. Keep in sync with utils/migrate_users.sh.
+setup_app_alias() {   # setup_app_alias ADMIN APP_USER
+    local admin="$1" app="$2" home f line
+    home=$(getent passwd "$admin" | cut -d: -f6)
+    f="$home/.bash_aliases"
+    line="alias app='sudo -Hu $app bash -c \"cd; exec bash -l\"'"
+    [[ -n "$home" && -d "$home" ]] || { echo "  [!] $admin has no home folder - no 'app' alias"; return 0; }
+    if grep -qsxF -- "$line" "$f" "$home/.bashrc"; then return 0; fi
+    if grep -qsE '^[[:space:]]*alias[[:space:]]+app=' "$f" "$home/.bashrc"; then
+        echo "  $admin already has another 'app' alias: left as it is"
+        return 0
+    fi
+    # Written as the admin, not as root: it is a file in the admin's own home
+    if runuser -u "$admin" -- sh -c 'printf "%s\n" "$2" >> "$1"' sh "$f" "$line"; then
+        echo "  Alias for $admin: 'app' opens a shell as $app (from the next login)"
+        grep -qs 'bash_aliases' "$home/.bashrc" || echo "  [!] $home/.bashrc does not read .bash_aliases: the alias does not work yet"
+    else
+        echo "  [!] Could not write $f - no 'app' alias"
+    fi
+}
+
+# The web app user needs no login shell without SSH login. One that has a shell keeps it: only the command is shown,
+# because older deploy scripts may use 'sudo -i' or 'su -', which stop working without it.
+report_app_shell() {   # report_app_shell APP_USER ALLOW_SSH(y/n)
+    local app="$1" ssh="$2" shell
+    shell=$(getent passwd "$app" | cut -d: -f7)
+    case "$shell" in
+        */nologin|*/false)
+            if [[ "$ssh" =~ ^[Yy]$ ]]; then
+                echo "  [!] $app may log in over SSH but has no login shell. To give it one: sudo usermod -s /bin/bash $app"
+            fi ;;
+        *)
+            if [[ ! "$ssh" =~ ^[Yy]$ ]]; then
+                echo "  $app has a login shell (${shell:-unknown}) it does not need. When no script uses 'sudo -iu $app' or 'su - $app':"
+                echo "      sudo usermod -s /usr/sbin/nologin $app"
+            fi ;;
+    esac
 }
 
 # The account git clients use for Forgejo over SSH: Forgejo's RUN_USER (the installer here creates 'git').
@@ -1075,7 +1115,7 @@ if [[ "$USER_CREATE_APP_USER" =~ ^[Yy]$ ]]; then
         echo "  User name must be 4-32 characters (a-z 0-9 _ -) and differ from the admin user."
         USER_APP_USERNAME=""
     done
-    prompt_if_unset USER_APP_ALLOW_SSH "  Allow SSH login for '$USER_APP_USERNAME'? (n = the admin uses 'sudo -iu $USER_APP_USERNAME') (y/n)" n "n"
+    prompt_if_unset USER_APP_ALLOW_SSH "  Allow SSH login for '$USER_APP_USERNAME'? (n = no login shell; the admin uses the alias 'app') (y/n)" n "n"
 else
     USER_APP_USERNAME=""
     USER_APP_ALLOW_SSH=n
@@ -2572,7 +2612,16 @@ if [[ -n "$USER_SUDO_USER_USERNAME" ]]; then
 fi
 if [[ -n "$USER_APP_USERNAME" ]]; then
     echo "  Web app user (no sudo): $USER_APP_USERNAME"
+    APP_USER_IS_NEW=n
+    id "$USER_APP_USERNAME" &>/dev/null || APP_USER_IS_NEW=y
     setup_nosudo_user "$USER_APP_USERNAME" 750
+    if [[ "$APP_USER_IS_NEW" == "y" && ! "$USER_APP_ALLOW_SSH" =~ ^[Yy]$ ]]; then
+        usermod -s /usr/sbin/nologin "$USER_APP_USERNAME"
+        echo "  $USER_APP_USERNAME has no login shell (no SSH login)"
+    fi
+    # Not while the web app user runs this itself: it still needs its shell
+    [[ "$APP_USER_TRANSITION" == "y" ]] || report_app_shell "$USER_APP_USERNAME" "$USER_APP_ALLOW_SSH"
+    setup_app_alias "$USER_SUDO_USER_USERNAME" "$USER_APP_USERNAME"
 fi
 if [[ -n "$USER_BACKUP_USERNAME" ]]; then
     echo "  Backup user (no sudo): $USER_BACKUP_USERNAME"
@@ -3399,9 +3448,9 @@ EOF
 
     echo ""
     echo "  [CIS] Ensuring system accounts do not have a login shell ..."
-    # Build exclusion list for service accounts that need a shell
+    # Build exclusion list for service accounts that need a shell. Forgejo's (normally 'git'): git over SSH needs it
     SHELL_LOCK_EXCLUDE="nobody"
-    [[ "$INSTALL_FORGEJO" =~ ^[Yy]$ || "$ISINSTALLED_FORGEJO" == "y" ]] && SHELL_LOCK_EXCLUDE="$SHELL_LOCK_EXCLUDE|forgejo"
+    [[ "$INSTALL_FORGEJO" =~ ^[Yy]$ || "$ISINSTALLED_FORGEJO" == "y" ]] && SHELL_LOCK_EXCLUDE="$SHELL_LOCK_EXCLUDE|forgejo|$(forgejo_ssh_user)"
     # Add other services here as needed e.g:
     # [[ "$INSTALL_GITLAB" =~ ^[Yy]$ ]] && SHELL_LOCK_EXCLUDE="$SHELL_LOCK_EXCLUDE|git"
 

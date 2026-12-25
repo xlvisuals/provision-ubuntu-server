@@ -45,11 +45,13 @@ The script works with three accounts, ideally with the same names on every serve
 | Account | Example | Purpose | sudo | SSH login |
 |---|---|---|---|---|
 | Admin | `example-root` | Setup and maintenance | yes | yes (key only) |
-| Web app user | `example` | Owns `/home/example/<app>`, runs the web apps and daemons (systemd units with `User=example`) | no | only with `USER_APP_ALLOW_SSH=y`; otherwise `sudo -iu example` |
+| Web app user | `example` | Owns `/home/example/<app>`, runs the web apps and daemons (systemd units with `User=example`) | no | only with `USER_APP_ALLOW_SSH=y`; otherwise the admin types `app` |
 | Backup user | `example-backup` | Runs the backup jobs and owns `/var/backups/<site>`; backup machines log in as it | no | read-only rsync only, enforced by sshd |
 | Emergency admin (optional) | `client` | Someone else's fallback access if you are unavailable (e.g. the client's) | yes, with its own password | yes (key only); root gets an email at every login |
 
 - **No passwords and no password ageing** for the web app and backup users. They have no password (`*`), so an "expired" password would only block their cron jobs and SSH key logins.
+- **No login shell for the web app user** when it has no SSH login: a new one gets `/usr/sbin/nologin`. The apps, daemons and cron jobs don't need one. An existing user keeps its shell, because older deploy scripts may use `sudo -i` or `su -`; the script shows the command to remove it. The backup user and `git` do need their shell.
+- **Working as the web app user:** the admin types `app`, an alias in the admin's `~/.bash_aliases` for `sudo -Hu example bash -c 'cd; exec bash -l'`. It works with and without a login shell. An `app` alias that is already there is left alone.
 - **Backup user over SSH:** sshd forces `rrsync -ro /` for it (`/etc/ssh/sshd_config.d/90-<backup user>-readonly.conf`), whatever its `authorized_keys` say. A backup machine can read what the backup user can read, and nothing else; it can't change or delete anything. Add each backup machine's key as `from="<IP>",restrict ssh-ed25519 AAAA... <machine>`.
 - **Reading the web apps:** run `sudo grant-backup-read /home/example/<app folder>` once per app. The backup user may then read exactly what the web app user's group may read: through ACLs, not group membership (the apps' files are often group-writable). Private files (no group read) stay private and are listed. No default ACLs are used, because they make Linux ignore the umask of whatever creates a file. Instead `grant-backup-read.timer` re-applies the rule to new files every hour.
 - **Emergency admin:** its own password and SSH key, so it can be removed without touching your access. It is exempt from password ageing: an account that stays unused for years must not be locked when it is needed. Each SSH login emails root (`/usr/local/sbin/notify-login`, called by PAM for the accounts in `/etc/notify-login.conf`). Set it with `USER_EMERGENCY_USERNAME`, or `--emergency NAME` for `utils/migrate_users.sh`.
@@ -78,7 +80,7 @@ Would you like to add a new sudo user? (y/n) : n
 Use current user 'example-root'? (y/n) : y
 Create a separate user that runs the web apps and daemons, without sudo? (y/n) [y]: y
   Web app user name [example]: example
-  Allow SSH login for 'example'? (n = the admin uses 'sudo -iu example') (y/n) [n]: n
+  Allow SSH login for 'example'? (n = no login shell; the admin uses the alias 'app') (y/n) [n]: n
 Create a backup user without sudo (backup machines log in with read-only rsync)? (y/n) [y]: y
   Backup user name [example-backup]: example-backup
 Would you like to configure LVM disks? (y/n) : y
@@ -408,7 +410,7 @@ USER_USE_CURRENT_USERNAME=n
 USER_SUDO_USER_USERNAME=example-root
 USER_CREATE_APP_USER=y
 USER_APP_USERNAME=example
-# n = no SSH login; the admin uses 'sudo -iu example'
+# n = no SSH login; no login shell for a new user; the admin uses the alias 'app'
 USER_APP_ALLOW_SSH=n
 USER_CREATE_BACKUP_USER=y
 USER_BACKUP_USERNAME=example-backup
@@ -1042,7 +1044,7 @@ Enable with `CONFIGURE_CIS_HARDENING=y`. All controls are applied idempotently â
 | Inactivity lock | Account locked 30 days after password expiry |
 | Umask | `027` set in `login.defs`, `/etc/profile`, `/etc/bash.bashrc` |
 | su restriction | `pam_wheel` restricts `su` to members of the `wheel` group |
-| System accounts | All system accounts (UID < 1000) set to `/usr/sbin/nologin`, except `root` and service accounts that legitimately need a shell (e.g. `forgejo`) |
+| System accounts | All system accounts (UID < 1000) set to `/usr/sbin/nologin`, except `root` and service accounts that legitimately need a shell (Forgejo's, normally `git`) |
 | Cron/at | Directories set to `700`, `crontab` to `600`. `/etc/cron.allow` and `/etc/at.allow` restrict scheduling to `root` and the sudo user |
 | SSH | `LogLevel INFO`, warning banner, no host-based auth, no user environment (`ClientAliveInterval 300` is already part of the base SSH hardening). CIS cipher suite, MACs, and key exchange algorithms enforced |
 | Sudo logging | `Defaults logfile="/var/log/sudo.log"` (skipped on Ubuntu 26.04 which uses `sudo-rs` and logs to journald) |
