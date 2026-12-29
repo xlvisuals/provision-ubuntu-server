@@ -1,13 +1,97 @@
 #!/bin/bash
 # UBUNTU 24.04 and 26.04 SERVER HEALTH CHECK SCRIPT
-# by Xlvisuals Limited
+# by Axel Busch + Claude
+# 29 December 2026
 # Standalone copy: keep in sync with the copy embedded in ubuntu_provision.sh (step 50)
+#
+# Usage: ubuntu_health_check.sh           colour-coded report
+#        ubuntu_health_check.sh --json    the same checks as one JSON document on stdout (needs jq)
+# --json never prompts and never changes anything. Exit code: 0 = report printed (also when checks failed: read
+# .summary.status), 1 = no report (not root, or it could not be built), 2 = wrong option, 3 = jq is missing.
+
+usage() { echo "Usage: $(basename "$0") [--json]"; }
+JSON=n
+for arg in "$@"; do
+    case "$arg" in
+        --json)    JSON=y ;;
+        -h|--help) usage; exit 0 ;;
+        *)         echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
+    esac
+done
 
 # Ensure the script is run as root
 if [ "$EUID" -ne 0 ]; then
-  echo "Please run as root (sudo)"
+  echo "Please run as root (sudo)" >&2
   exit 1
 fi
+
+# --- JSON output (--json) ---
+# Every check prints its text line and records the same value with j_set / j_add. With --json the text goes to
+# /dev/null and the recorded values are turned into one document at the end, so stdout is a complete document or empty.
+# Call j_* in the main shell only: what is recorded inside $( ) or behind a pipe is lost.
+# status: ok (green), info (grey, only a fact), warning (yellow), critical (red), unknown (could not be checked).
+if [[ "$JSON" == "y" ]]; then
+    export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"      # cron and other programs often run without the sbin directories
+    command -v jq >/dev/null 2>&1 || { echo "--json needs jq: sudo apt install jq" >&2; exit 3; }
+    export LC_ALL=C.UTF-8                # the output of other tools is parsed: no translations, no decimal comma
+    exec 3>&1 >/dev/null </dev/null      # fd 3 = the real stdout
+fi
+J=()               # flat list of path, type (s string, r number/boolean, a empty list), value
+declare -A J_N=()  # number of items per list
+_j_fields() {      # _j_fields PATH key=text key:=number|true|false ... (empty text or an invalid number becomes null)
+    local path="$1" kv k; shift
+    for kv in "$@"; do
+        k=${kv%%=*}
+        if [[ "$k" == *: ]]; then J+=("$path/${k%:}" r "${kv#*=}"); else J+=("$path/$k" s "${kv#*=}"); fi
+    done
+}
+j_set() { [[ "$JSON" == "y" ]] || return 0; _j_fields "$@"; }     # j_set PATH key=value ... : fields of an object
+j_add() {          # j_add PATH key=value ... : append an object to the list PATH
+    [[ "$JSON" == "y" ]] || return 0
+    local path="$1" n=${J_N[$1]:-0}; shift
+    J_N[$path]=$((n + 1))
+    _j_fields "$path/$n" "$@"
+}
+j_list() {         # j_list PATH [text ...] : append texts to the list PATH; without texts it is an empty list
+    [[ "$JSON" == "y" ]] || return 0
+    local path="$1" v; shift
+    J+=("$path" a "")
+    for v in "$@"; do J+=("$path/${J_N[$path]:-0}" s "$v"); J_N[$path]=$(( ${J_N[$path]:-0} + 1 )); done
+}
+j_time() { date -d "$1" +%Y-%m-%dT%H:%M:%S%:z 2>/dev/null; }       # any date text -> ISO 8601, empty if unreadable
+j_print() {        # build the document from J, add the summary, print it on the real stdout
+    local doc
+    # shellcheck disable=SC2016 # jq variables
+    doc=$(printf '%s\0' "${J[@]}" | jq -Rs '
+        split("\u0000") as $t
+        | reduce range(0; ($t | length) - 2; 3) as $i ({};
+            ($t[$i] | split("/") | map(if test("^[0-9]+$") then tonumber else . end)) as $path
+            | $t[$i + 1] as $type | $t[$i + 2] as $v
+            | if $type == "a" then (if getpath($path) == null then setpath($path; []) else . end)
+              else setpath($path;
+                if $type == "s" then (if $v == "" then null else $v end)
+                elif $v == "true" then true elif $v == "false" then false
+                elif ($v | test("^-?[0-9]+([.][0-9]+)?$")) then ($v | tonumber)
+                else null end) end)
+        | . as $doc
+        | [paths(type == "object" and (.status | type) == "string") as $p | ($doc | getpath($p))
+           + {section: $p[0], key: ($p | map(select(type == "string")) | last)}] as $checks
+        | ($checks | map(.status)) as $st
+        | .summary = {
+            status: (if any($st[]; . == "critical") then "critical" elif any($st[]; . == "unknown") then "unknown"
+                     elif any($st[]; . == "warning") then "warning" else "ok" end),
+            counts: (reduce $st[] as $s ({critical: 0, unknown: 0, warning: 0, ok: 0, info: 0}; .[$s] += 1)),
+            problems: [$checks[] | select(.status == "critical" or .status == "unknown" or .status == "warning")
+                       | {section, name: (.name // .path // .key), status, message}]
+          }
+        | {schema_version, generated_at, hostname, summary} + .') || doc=""
+    [[ -n "$doc" ]] || { echo "Could not build the JSON report." >&2; return 1; }
+    printf '%s\n' "$doc" >&3
+}
+J+=(schema_version r 1  generated_at s "$(date +%Y-%m-%dT%H:%M:%S%:z)"  hostname s "$(hostname)")
+# Lists that are always present, also when empty
+for j_l in ssh_config kernel_modules recent_failed_ssh_logins password_expiry services service_versions \
+           certificates apparmor_denials ports smoke_tests; do j_list "$j_l"; done
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -23,12 +107,16 @@ check_service_status() {
     units=$(systemctl list-unit-files "${service}.service" 2>/dev/null) || true
     if ! echo "$units" | grep -q "${service}.service"; then
         echo -e "$name: ${GREY}[NOT INSTALLED]${NC}"
+        j_add services name="$name" unit="$service" state=not_installed status=info
     elif systemctl is-active --quiet "$service" 2>/dev/null; then
         echo -e "$name: ${GREEN}[RUNNING]${NC}"
+        j_add services name="$name" unit="$service" state=running status=ok
     elif systemctl is-failed --quiet "$service" 2>/dev/null; then
         echo -e "$name: ${RED}[FAILED]${NC}"
+        j_add services name="$name" unit="$service" state=failed status=critical message="service failed"
     else
         echo -e "$name: ${YELLOW}[STOPPED]${NC}"
+        j_add services name="$name" unit="$service" state=stopped status=warning message="service stopped"
     fi
 }
 
@@ -43,7 +131,6 @@ echo "==========================================="
 # sudo sshd -T | egrep -i '^(UsePAM|PermitRootLogin|KbdInteractiveAuthentication|PasswordAuthentication|PermitEmptyPasswords|MaxStartups|LoginGraceTime|MaxAuthTries|PubkeyAuthentication|AllowUsers|ClientAliveInterval|ClientAliveCountMax|MaxSessions|AllowTcpForwarding|AllowStreamLocalForwarding|AllowAgentForwarding|PermitTunnel|TCPKeepAlive|X11Forwarding|IgnoreRhosts|AuthenticationMethods|PrintMotd) '
 # Fetch the active runtime configuration from sshd
 # Anchored (^...<space>): otherwise 'MaxStartups' also matches PerSourceMaxStartups, which has no rule.
-sudo sshd -T | egrep -i '^(UsePAM|PermitRootLogin|KbdInteractiveAuthentication|PasswordAuthentication|PermitEmptyPasswords|MaxStartups|LoginGraceTime|MaxAuthTries|PubkeyAuthentication|AllowUsers|ClientAliveInterval|ClientAliveCountMax|MaxSessions|AllowTcpForwarding|AllowStreamLocalForwarding|AllowAgentForwarding|PermitTunnel|TCPKeepAlive|X11Forwarding|IgnoreRhosts|AuthenticationMethods|PrintMotd) ' | \
 while read -r param value; do
     # Normalize parameter name to lowercase for easy matching
     param_lower=$(echo "$param" | tr '[:upper:]' '[:lower:]')
@@ -63,9 +150,9 @@ while read -r param value; do
         maxauthtries)
             if [ "$value" -le 4 ]; then is_safe=true; fi
             ;;
-        # LogingGraceTime should be 60 seconds or fewer
+        # LoginGraceTime should be 60 seconds or fewer; 0 = no limit
         logingracetime)
-            if [ "$value" -le 60 ]; then is_safe=true; fi
+            if [ "$value" -ge 1 ] && [ "$value" -le 60 ]; then is_safe=true; fi
             ;;
         # MaxSessions should be restricted (e.g., 10 or fewer)
         maxsessions)
@@ -75,9 +162,9 @@ while read -r param value; do
         clientaliveinterval)
             if [ "$value" -ge 1 ] && [ "$value" -le 300 ]; then is_safe=true; fi
             ;;
-        # ClientAliveCountMax should be low (e.g., 2 or fewer)
+        # ClientAliveCountMax should be low (e.g., 2 or fewer); 0 = dead sessions are never dropped
         clientalivecountmax)
-            if [ "$value" -le 2 ]; then is_safe=true; fi
+            if [ "$value" -ge 1 ] && [ "$value" -le 2 ]; then is_safe=true; fi
             ;;
         # Pass-through rules: parameters that vary wildly by environment (like AllowUsers, MaxStartups, AllowTcpForwarding)
         # We default them to green if they exist, or you can customize their rules below
@@ -89,10 +176,13 @@ while read -r param value; do
     # Print the result with the evaluated color
     if [ "$is_safe" = true ]; then
         echo -e "${param} ${value} -> ${GREEN}[OK]${NC}"
+        j_add ssh_config name="$param" value="$value" status=ok
     else
         echo -e "${param} ${value} -> ${RED}[WARNING]${NC}"
+        j_add ssh_config name="$param" value="$value" status=critical message="$param is set to $value"
     fi
-done
+done < <(sudo sshd -T | egrep -i '^(UsePAM|PermitRootLogin|KbdInteractiveAuthentication|PasswordAuthentication|PermitEmptyPasswords|MaxStartups|LoginGraceTime|MaxAuthTries|PubkeyAuthentication|AllowUsers|ClientAliveInterval|ClientAliveCountMax|MaxSessions|AllowTcpForwarding|AllowStreamLocalForwarding|AllowAgentForwarding|PermitTunnel|TCPKeepAlive|X11Forwarding|IgnoreRhosts|AuthenticationMethods|PrintMotd) ')
+[[ -n "${J_N[ssh_config]:-}" ]] || j_add ssh_config name="sshd -T" status=unknown message="could not read the sshd configuration"
 
 echo ""
 echo "Swap config"
@@ -102,7 +192,10 @@ if [ -n "$(swapon --show)" ]; then
     if [ "$SWAP_VAL" -gt 10 ]; then
         echo "WARNING: Swappiness is set to $SWAP_VAL."
         echo "A value of 10 or lower is recommended for high-performance."
-        read -p "Would you like to set swappiness to 10 now? (y/n)" FIX_SWAP
+        j_set swap enabled:=true swappiness:="$SWAP_VAL" status=warning message="swappiness is $SWAP_VAL, 10 or lower is recommended"
+        FIX_SWAP=n
+        # --json only reports: never ask, never change
+        [[ "$JSON" == "y" ]] || read -p "Would you like to set swappiness to 10 now? (y/n)" FIX_SWAP
         if [[ "$FIX_SWAP" =~ ^[Yy]$ ]]; then
             sysctl vm.swappiness=10
             # Make it permanent
@@ -115,20 +208,34 @@ if [ -n "$(swapon --show)" ]; then
         fi
     else
         echo "Swappiness is already optimized ($SWAP_VAL)."
+        j_set swap enabled:=true swappiness:="$SWAP_VAL" status=ok
     fi
 else
     echo "No swap space detected."
+    j_set swap enabled:=false status=info
+fi
+if [[ "$JSON" == "y" ]]; then
+    read -r _ J_TOTAL J_USED _ < <(free -b | grep '^Swap:')
+    j_set swap total_bytes:="$J_TOTAL" used_bytes:="$J_USED"
 fi
 
 echo ""
 echo "Disk space"
 echo "==========================================="
 df -h / | tail -n1 | awk '{print "Used: " $3 " / " $2 " (" $5 " full)"}'
+if [[ "$JSON" == "y" ]]; then
+    read -r J_TOTAL J_USED J_AVAIL J_PCT < <(df -B1 --output=size,used,avail,pcent / | tail -n1)
+    j_set disk mount=/ total_bytes:="$J_TOTAL" used_bytes:="$J_USED" available_bytes:="$J_AVAIL" used_percent:="${J_PCT%\%}"
+fi
 
 echo ""
 echo "Memory"
 echo "==========================================="
 free -h | awk '/^Mem:/ {print "Used: " $3 " / " $2}'
+if [[ "$JSON" == "y" ]]; then
+    read -r _ J_TOTAL J_USED _ _ _ J_AVAIL < <(free -b | grep '^Mem:')
+    j_set memory total_bytes:="$J_TOTAL" used_bytes:="$J_USED" available_bytes:="$J_AVAIL"
+fi
 
 echo ""
 echo "Inodes"
@@ -137,11 +244,14 @@ INODE_PCT=$(df -i / | awk 'NR==2 {gsub("%","",$5); print $5}')
 if [[ "$INODE_PCT" =~ ^[0-9]+$ ]]; then
     if [ "$INODE_PCT" -ge 90 ]; then
         echo -e "Root filesystem inodes: ${INODE_PCT}% used -> ${RED}[WARNING]${NC}"
+        j_set inodes mount=/ used_percent:="$INODE_PCT" status=critical message="${INODE_PCT}% of the inodes are used"
     else
         echo -e "Root filesystem inodes: ${INODE_PCT}% used -> ${GREEN}[OK]${NC}"
+        j_set inodes mount=/ used_percent:="$INODE_PCT" status=ok
     fi
 else
     echo "Could not determine inode usage."
+    j_set inodes mount=/ used_percent:= status=unknown message="could not determine inode usage"
 fi
 
 echo ""
@@ -150,8 +260,15 @@ echo "==========================================="
 echo "Uptime : $(uptime -p)"
 LOAD1=$(cut -d' ' -f1 /proc/loadavg)
 echo "Load   : $(cut -d' ' -f1-3 /proc/loadavg) ($(nproc) cores)"
+if [[ "$JSON" == "y" ]]; then
+    read -r J_UP _ < /proc/uptime
+    read -r J_L1 J_L5 J_L15 _ < /proc/loadavg
+    j_set uptime seconds:="${J_UP%.*}" booted_at="$(j_time "$(uptime -s)")"
+    j_set load load1:="$J_L1" load5:="$J_L5" load15:="$J_L15" cores:="$(nproc)" status=ok
+fi
 if awk -v l="$LOAD1" -v c="$(nproc)" 'BEGIN {exit !(l > c)}'; then
     echo -e "  1-min load exceeds core count -> ${YELLOW}[HIGH]${NC}"
+    j_set load status=warning message="1-min load exceeds core count"
 fi
 
 echo ""
@@ -216,31 +333,54 @@ RR_REASONS=$(grep -v '^info: ' <<<"$RR_OUT" || true)
 if [[ -n "$RR_REASONS" ]]; then
     echo -e "${YELLOW}[REBOOT REQUIRED]${NC}"
     sed 's/^/  /' <<<"$RR_REASONS"
+    j_set reboot required:=true status=warning message="$(head -n1 <<<"$RR_REASONS")"
 else
     echo -e "${GREEN}[NO REBOOT NEEDED]${NC}"
+    j_set reboot required:=false status=ok
 fi
 grep '^info: ' <<<"$RR_OUT" | sed 's/^info: /  Note: /' || true
+if [[ "$JSON" == "y" ]]; then
+    mapfile -t J_LINES < <(sed 's/^ *//' <<<"$RR_REASONS" | grep .)
+    j_list reboot/reasons "${J_LINES[@]}"
+    mapfile -t J_LINES < <(sed -n 's/^info: //p' <<<"$RR_OUT")
+    j_list reboot/notes "${J_LINES[@]}"
+    j_set reboot running_kernel="$(uname -r)"
+fi
 
 echo ""
 echo "Time synchronisation"
 echo "==========================================="
 if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]; then
     echo -e "Clock synchronised -> ${GREEN}[OK]${NC}"
+    j_set time synchronised:=true status=ok
 else
     echo -e "Clock NOT synchronised -> ${RED}[WARNING]${NC}"
+    j_set time synchronised:=false status=critical message="clock is not synchronised"
 fi
 echo "Timezone: $(timedatectl show -p Timezone --value 2>/dev/null)"
+[[ "$JSON" == "y" ]] && j_set time timezone="$(timedatectl show -p Timezone --value 2>/dev/null)"
 
 echo ""
 echo "TCP Transmit Offloading"
 echo "==========================================="
 PRIMARY_INTERFACE=$(ip -o -4 route show to default | awk '{print $5}')
 if systemctl is-active --quiet disable-offload.service; then
-    ethtool -k $PRIMARY_INTERFACE 2>/dev/null | grep "tx-checksumming" \
-        && echo -e "${GREEN}[DISABLED]${NC}" \
-        || echo -e "${RED}[UNKNOWN]${NC}"
+    # The service can be active while offloading is still on: go by the value ethtool reports
+    J_TX=$(ethtool -k "$PRIMARY_INTERFACE" 2>/dev/null | awk '/^tx-checksumming:/ {print $2}')
+    [[ -n "$J_TX" ]] && echo "tx-checksumming: $J_TX"
+    case "$J_TX" in
+        off) echo -e "${GREEN}[DISABLED]${NC}"
+             j_set tx_offload configured:=true interface="$PRIMARY_INTERFACE" tx_checksumming=off status=ok ;;
+        on)  echo -e "${YELLOW}[STILL ON]${NC} although disable-offload.service is active (try: sudo systemctl restart disable-offload)"
+             j_set tx_offload configured:=true interface="$PRIMARY_INTERFACE" tx_checksumming=on status=warning \
+                   message="disable-offload.service is active but tx-checksumming is still on" ;;
+        *)   echo -e "${RED}[UNKNOWN]${NC}"
+             j_set tx_offload configured:=true interface="$PRIMARY_INTERFACE" tx_checksumming= status=unknown \
+                   message="could not read the offload settings" ;;
+    esac
 else
     echo -e "${NC}[NOT CONFIGURED]${NC}"
+    j_set tx_offload configured:=false interface="$PRIMARY_INTERFACE" status=info
 fi
 
 echo ""
@@ -248,8 +388,10 @@ echo "Network traffic (vnstat)"
 echo "==========================================="
 if ! command -v vnstat &>/dev/null; then
     echo -e "vnstat: ${GREY}[NOT INSTALLED]${NC}"
+    j_set network_traffic state=not_installed status=info
 elif ! systemctl is-active --quiet vnstat.service 2>/dev/null; then
     echo -e "vnstat: ${RED}[SERVICE NOT RUNNING]${NC}  (try: sudo systemctl enable --now vnstat)"
+    j_set network_traffic state=not_running status=critical message="vnstat service is not running"
 else
     if vnstat -i "$PRIMARY_INTERFACE" &>/dev/null; then
         echo "Interface: $PRIMARY_INTERFACE"
@@ -259,8 +401,22 @@ else
         echo ""
         echo "Last 2 months:"
         vnstat -i "$PRIMARY_INTERFACE" -m 2 2>/dev/null | tail -n +4 | sed 's/^/  /'
+        if [[ "$JSON" == "y" ]]; then
+            j_set network_traffic state=ok interface="$PRIMARY_INTERFACE" status=ok
+            j_list network_traffic/days; j_list network_traffic/months
+            # bytes; only jsonversion 2 (vnstat 2.x) reports them as such
+            while read -r J_D J_RX J_TX; do
+                j_add network_traffic/days date="$J_D" rx_bytes:="$J_RX" tx_bytes:="$J_TX"
+            done < <(vnstat -i "$PRIMARY_INTERFACE" --json d 3 2>/dev/null | jq -r 'select(.jsonversion == "2")
+                | .interfaces[0].traffic.day[] | "\(.date.year)-\("0\(.date.month)"[-2:])-\("0\(.date.day)"[-2:]) \(.rx) \(.tx)"' 2>/dev/null)
+            while read -r J_D J_RX J_TX; do
+                j_add network_traffic/months month="$J_D" rx_bytes:="$J_RX" tx_bytes:="$J_TX"
+            done < <(vnstat -i "$PRIMARY_INTERFACE" --json m 2 2>/dev/null | jq -r 'select(.jsonversion == "2")
+                | .interfaces[0].traffic.month[] | "\(.date.year)-\("0\(.date.month)"[-2:]) \(.rx) \(.tx)"' 2>/dev/null)
+        fi
     else
         echo -e "No data for $PRIMARY_INTERFACE yet -> ${YELLOW}[COLLECTING]${NC}"
+        j_set network_traffic state=collecting interface="$PRIMARY_INTERFACE" status=warning message="no data for $PRIMARY_INTERFACE yet"
         echo "  vnstat needs a few minutes after install to start recording."
         echo "  If the interface is missing: sudo vnstat --add -i $PRIMARY_INTERFACE"
     fi
@@ -274,8 +430,10 @@ for module in algif_aead af_alg esp4 esp6 rxrpc; do
     status=$(modprobe -n -v "$module" 2>&1)
     if echo "$status" | grep -q "install /bin/false"; then
         echo -e "${module}: ${GREEN}[BLOCKED]${NC}"
+        j_add kernel_modules name="$module" blocked:=true status=ok
     else
         echo -e "${module}: ${RED}[VULNERABLE / ALLOWED]${NC}"
+        j_add kernel_modules name="$module" blocked:=false status=critical message="module is not blocked"
     fi
 done
 
@@ -283,11 +441,106 @@ echo ""
 echo "Failed systemd units"
 echo "==========================================="
 systemctl --failed --no-legend | grep -v "^$" || echo -e "${GREEN}None${NC}"
+if [[ "$JSON" == "y" ]]; then
+    j_list failed_units/units
+    if J_OUT=$(systemctl --failed --no-legend --plain 2>/dev/null); then
+        mapfile -t J_LINES < <(awk 'NF {print $1}' <<<"$J_OUT")
+        j_list failed_units/units "${J_LINES[@]}"
+        if (( ${#J_LINES[@]} > 0 )); then j_set failed_units status=critical message="${#J_LINES[@]} failed: ${J_LINES[*]}"
+        else j_set failed_units status=ok; fi
+    else
+        j_set failed_units status=unknown message="systemctl could not list the units"
+    fi
+fi
 
 echo ""
 echo "Recent failed SSH logins"
 echo "==========================================="
 journalctl _SYSTEMD_UNIT=ssh.service --no-pager -n 5 --grep "Failed|Invalid"
+if [[ "$JSON" == "y" ]]; then
+    # "2026-01-31T10:00:00+13:00 host sshd[123]: text"
+    while read -r J_D _ _ J_MSG; do
+        j_add recent_failed_ssh_logins time="$(j_time "$J_D")" message="$J_MSG"
+    done < <(journalctl _SYSTEMD_UNIT=ssh.service --no-pager -q -o short-iso -n 5 --grep "Failed|Invalid" 2>/dev/null)
+fi
+
+echo ""
+echo "Password expiry (login accounts)"
+echo "==========================================="
+# root and every account with UID >= 1000, from /etc/shadow (not 'chage -l': its output depends on the locale).
+# An expired password must be changed at the next login (sudo refuses until then); after the inactive days
+# the account is locked and SSH key logins are refused too.
+TODAY_DAYS=$(( $(date +%s) / 86400 ))
+day_to_date() { date -u -d "@$(( $1 * 86400 ))" +%Y-%m-%d; }
+printf '  %-18s %-6s %s\n' "Account" "sudo" "Password"
+while read -r ACC; do
+    IFS=: read -r _ PW LAST _ MAX _ INACT ACCEXP <<< "$(getent shadow "$ACC")"
+    SUDO=no
+    id -nG "$ACC" 2>/dev/null | tr ' ' '\n' | grep -qxE 'sudo|admin' && SUDO=yes
+    [[ "$ACC" == "root" ]] && SUDO=-
+    J_EXP=""; J_LEFT=""; J_LOCK=""; J_AST=ok    # J_AST: status of an account expiry date
+    if [[ -z "$PW" ]]; then
+        STATE="${RED}[EMPTY PASSWORD]${NC}"
+        J_STATE=empty_password; J_ST=critical
+    elif [[ "$PW" == "*" || "$PW" == "!"* ]]; then
+        J_ST=info
+        if [[ "$PW" == "*" ]]; then STATE="${GREY}no password (SSH key only)${NC}"; J_STATE=no_password
+        else STATE="${GREY}password locked (passwd -l; SSH key only)${NC}"; J_STATE=password_locked; fi
+        # still subject to ageing: an "expired" account also blocks key logins and cron
+        if [[ -n "$MAX" && "$MAX" -ge 0 && "$MAX" -lt 99999 && -n "$LAST" ]]; then
+            STATE="$STATE, ${YELLOW}[password ageing on: expires $(day_to_date $(( LAST + MAX )))]${NC}"
+            J_ST=warning; J_EXP=$(day_to_date $(( LAST + MAX ))); J_LEFT=$(( LAST + MAX - TODAY_DAYS ))
+        fi
+    elif [[ "$LAST" == "0" ]]; then
+        STATE="${YELLOW}[must be changed at next login]${NC}"
+        J_STATE=must_change; J_ST=warning
+    elif [[ -z "$MAX" || "$MAX" -lt 0 || "$MAX" -ge 99999 || -z "$LAST" ]]; then
+        STATE="${GREEN}[never expires]${NC}"
+        J_STATE=never_expires; J_ST=ok
+    else
+        EXP=$(( LAST + MAX )); LEFT=$(( EXP - TODAY_DAYS ))
+        LOCK=""
+        [[ -n "$INACT" && "$INACT" -ge 0 ]] && LOCK=$(( EXP + INACT ))
+        J_STATE=valid; J_EXP=$(day_to_date "$EXP"); J_LEFT=$LEFT
+        [[ -n "$LOCK" ]] && J_LOCK=$(day_to_date "$LOCK")
+        if [[ -n "$LOCK" && "$TODAY_DAYS" -gt "$LOCK" ]]; then
+            STATE="${RED}[LOCKED since $(day_to_date "$LOCK"): expired $(day_to_date "$EXP")]${NC}"
+            J_STATE=locked; J_ST=critical
+        elif [[ "$LEFT" -lt 0 ]]; then
+            STATE="${RED}[EXPIRED $(day_to_date "$EXP")${LOCK:+, locks $(day_to_date "$LOCK")}]${NC}"
+            J_STATE=expired; J_ST=critical
+        elif [[ "$LEFT" -lt 14 ]]; then
+            STATE="${RED}[expires $(day_to_date "$EXP"), ${LEFT}d left${LOCK:+; locks $(day_to_date "$LOCK")}]${NC}"
+            J_ST=critical
+        elif [[ "$LEFT" -lt 30 ]]; then
+            STATE="${YELLOW}[expires $(day_to_date "$EXP"), ${LEFT}d left${LOCK:+; locks $(day_to_date "$LOCK")}]${NC}"
+            J_ST=warning
+        else
+            STATE="${GREEN}[expires $(day_to_date "$EXP"), ${LEFT}d left${LOCK:+; locks $(day_to_date "$LOCK")}]${NC}"
+            J_ST=ok
+        fi
+    fi
+    J_ACCEXP=""
+    if [[ -n "$ACCEXP" && "$ACCEXP" -ge 0 ]]; then
+        J_ACCEXP=$(day_to_date "$ACCEXP")
+        if [[ "$ACCEXP" -le "$TODAY_DAYS" ]]; then
+            STATE="$STATE, ${RED}[ACCOUNT EXPIRED $(day_to_date "$ACCEXP")]${NC}"
+            J_AST=critical
+        else
+            STATE="$STATE, account expires $(day_to_date "$ACCEXP")"
+        fi
+    fi
+    printf '  %-18s %-6s ' "$ACC" "$SUDO"
+    echo -e "$STATE"
+    if [[ "$JSON" == "y" ]]; then
+        case "$SUDO" in yes) J_SUDO=true ;; no) J_SUDO=false ;; *) J_SUDO="" ;; esac     # null for root
+        [[ "$J_AST" == "critical" ]] && J_ST=critical
+        J_MSG=""
+        [[ "$J_ST" == "warning" || "$J_ST" == "critical" ]] && J_MSG=$(echo -e "$STATE" | sed 's/\x1b\[[0-9;]*m//g; s/[][]//g')
+        j_add password_expiry name="$ACC" sudo:="$J_SUDO" state="$J_STATE" password_expires="$J_EXP" days_left:="$J_LEFT" \
+              locks_on="$J_LOCK" account_expires="$J_ACCEXP" status="$J_ST" message="$J_MSG"
+    fi
+done < <(awk -F: '$1 == "root" || ($3 >= 1000 && $1 != "nobody") { print $1 }' /etc/passwd)
 
 echo ""
 echo "Outbound limits (egress-limits)"
@@ -295,15 +548,19 @@ echo "==========================================="
 # Service users may only connect where /etc/egress-limits.conf allows; blocked attempts are logged as "egress-limits: ".
 if [[ ! -x /usr/local/sbin/egress-limits ]]; then
     echo -e "  ${YELLOW}Not installed${NC} (ubuntu_provision.sh: CONFIGURE_EGRESS=y)"
+    j_set egress_limits installed:=false status=warning message="egress-limits is not installed"
 elif ! nft list table inet egress_limits >/dev/null 2>&1; then
     echo -e "  ${RED}Rules not loaded${NC}: sudo egress-limits apply"
+    j_set egress_limits installed:=true rules_loaded:=false status=critical message="rules are not loaded"
 else
     EG_MODE=$(awk '$1 == "mode" {print $2}' /etc/egress-limits.conf 2>/dev/null | tail -n 1)
     EG_USERS=$(awk '!/^[[:space:]]*(#|$)/ && $1 != "mode" {print $1}' /etc/egress-limits.conf 2>/dev/null | sort -u | tr '\n' ' ')
     EG_BLOCKED=$(journalctl -k --since "24 hours ago" -g 'egress-limits: ' --no-pager -q 2>/dev/null | wc -l)
     if [[ "$EG_MODE" == "enforce" ]]; then
         echo -e "  Mode: ${GREEN}enforce${NC}"
+        J_ST=ok; J_MSG=""
     else
+        J_ST=warning; J_MSG="mode is ${EG_MODE:-not set}: blocked connections are only logged"
         echo -e "  Mode: ${YELLOW}${EG_MODE:-?}${NC} (only logs: set 'mode enforce' in /etc/egress-limits.conf, then: sudo egress-limits apply)"
     fi
     echo "  Limited users: ${EG_USERS:-none}"
@@ -316,14 +573,36 @@ else
     else
         echo -e "  ${GREEN}No blocked connections in 24 hours${NC}"
     fi
-    systemctl is-enabled --quiet egress-limits.service 2>/dev/null ||
+    J_BOOT=true
+    systemctl is-enabled --quiet egress-limits.service 2>/dev/null || {
         echo -e "  ${RED}egress-limits.service is not enabled: the rules are not loaded at boot${NC}"
+        J_BOOT=false
+    }
+    if [[ "$JSON" == "y" ]]; then
+        [[ "$EG_BLOCKED" -gt 0 ]] && { J_ST=warning; J_MSG="${J_MSG:+$J_MSG; }$EG_BLOCKED blocked connection(s) logged in 24 hours"; }
+        [[ "$J_BOOT" == "false" ]] && { J_ST=critical; J_MSG="${J_MSG:+$J_MSG; }the rules are not loaded at boot"; }
+        j_set egress_limits installed:=true rules_loaded:=true enabled_at_boot:="$J_BOOT" mode="$EG_MODE" \
+              blocked_24h:="$EG_BLOCKED" status="$J_ST" message="$J_MSG"
+        read -ra J_LINES <<<"$EG_USERS"
+        j_list egress_limits/limited_users "${J_LINES[@]}"
+        j_list egress_limits/recent_blocked
+        while read -r J_UID J_DST J_PORT; do
+            j_add egress_limits/recent_blocked user="$(getent passwd "$J_UID" | cut -d: -f1)" uid:="$J_UID" destination="$J_DST" port:="$J_PORT"
+        done < <(journalctl -k --since "24 hours ago" -g 'egress-limits: ' --no-pager -q 2>/dev/null | tail -n 5 |
+                 sed -nE 's/.*DST=([^ ]+).*DPT=([0-9]+).*UID=([0-9]+).*/\3 \1 \2/p')
+    fi
 fi
 
 echo ""
 echo "Pending updates"
 echo "==========================================="
-apt-get -s upgrade 2>/dev/null | grep -P "^\d+ upgraded" || echo "Could not check."
+APT_LINE=$(apt-get -s upgrade 2>/dev/null | grep -P "^\d+ upgraded")
+echo "${APT_LINE:-Could not check.}"
+if [[ "$APT_LINE" =~ ^([0-9]+)\ upgraded,.*\ ([0-9]+)\ not\ upgraded ]]; then
+    j_set updates upgradable:="${BASH_REMATCH[1]}" not_upgraded:="${BASH_REMATCH[2]}" status=info
+else
+    j_set updates upgradable:= not_upgraded:= status=unknown message="could not check for pending updates"
+fi
 
 echo ""
 echo "Excluded from unattended upgrades (a manual apt upgrade still installs them)"
@@ -331,19 +610,28 @@ echo "==========================================="
 UU_PATS=$(apt-config dump Unattended-Upgrade::Package-Blacklist 2>/dev/null \
           | sed -n 's/^Unattended-Upgrade::Package-Blacklist:: "\(.*\)";$/\1/p')
 HELD_LIST=$(apt-mark showhold 2>/dev/null)
-upg_status() {   # upg_status PACKAGE -> "version: [status]"; returns 1 when an update is available
+upg_status() {   # upg_status PACKAGE sets UPG_LINE="version: [status]"; returns 1 when an update is available
     local p="$1" inst cand
     inst=$(dpkg-query -W -f='${Version}' "$p" 2>/dev/null) || inst="?"
     cand=$(apt-cache policy "$p" 2>/dev/null | awk '/^ +Candidate:/ {print $2; exit}')
     if [[ -n "$cand" && "$cand" != "(none)" && "$inst" != "?" ]] && dpkg --compare-versions "$cand" gt "$inst"; then
-        echo -e "$inst: ${YELLOW}[UPDATE AVAILABLE: $cand]${NC}"; return 1
+        UPG_LINE="$inst: ${YELLOW}[UPDATE AVAILABLE: $cand]${NC}"
+        J_UPG=(installed="$inst" candidate="$cand" update_available:=true status=warning message="update available: $cand")
+        return 1
     fi
-    echo -e "$inst: ${GREEN}[up to date]${NC}"
+    UPG_LINE="$inst: ${GREEN}[up to date]${NC}"
+    J_UPG=(installed="$inst" candidate="$cand" update_available:=false status=ok)
+    if [[ "$inst" == "?" || -z "$cand" || "$cand" == "(none)" ]]; then     # nothing to compare with
+        J_UPG=(installed="${inst#\?}" candidate= update_available:= status=unknown message="no installed or candidate version found")
+    fi
 }
+j_list excluded_packages/patterns; j_list excluded_packages/packages; j_list pinned_packages/packages
 if [[ -z "$UU_PATS" ]]; then
     echo "  None"
 else
     echo "  Patterns: $(tr '\n' ' ' <<<"$UU_PATS")"
+    mapfile -t J_LINES <<<"$UU_PATS"
+    j_list excluded_packages/patterns "${J_LINES[@]}"
     UU_WAITING=0; UU_FOUND=0
     while read -r up; do
         [[ -n "$up" ]] || continue
@@ -351,8 +639,9 @@ else
             [[ -n "$pat" && "$up" =~ ^($pat) ]] || continue
             UU_FOUND=$((UU_FOUND + 1))
             hp_note=""; grep -qxF "$up" <<<"$HELD_LIST" && hp_note=" (also pinned)"
-            if hp_line=$(upg_status "$up"); then :; else UU_WAITING=$((UU_WAITING + 1)); fi
-            echo -e "  $up $hp_line$hp_note"
+            if upg_status "$up"; then :; else UU_WAITING=$((UU_WAITING + 1)); fi
+            echo -e "  $up $UPG_LINE$hp_note"
+            j_add excluded_packages/packages name="$up" pinned:="$([[ -n "$hp_note" ]] && echo true || echo false)" "${J_UPG[@]}"
             break
         done <<<"$UU_PATS"
     done < <(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 2>/dev/null | awk '$1 == "ii" {print $2}')
@@ -369,8 +658,9 @@ else
     HELD_WAITING=0
     while read -r hp; do
         [[ -n "$hp" ]] || continue
-        if hp_line=$(upg_status "$hp"); then :; else HELD_WAITING=$((HELD_WAITING + 1)); fi
-        echo -e "  $hp $hp_line"
+        if upg_status "$hp"; then :; else HELD_WAITING=$((HELD_WAITING + 1)); fi
+        echo -e "  $hp $UPG_LINE"
+        j_add pinned_packages/packages name="$hp" "${J_UPG[@]}"
     done <<<"$HELD_LIST"
     (( HELD_WAITING > 0 )) && echo -e "  ${YELLOW}$HELD_WAITING pinned package(s) have updates: sudo upgrade-held-packages${NC}"
 fi
@@ -378,8 +668,10 @@ if [[ -n "$UU_PATS" || -n "$HELD_LIST" ]]; then
     if [[ -x /usr/local/sbin/held-package-updates && -f /etc/systemd/system/apt-daily.service.d/held-package-updates.conf ]]; then
         HELD_MAIL=$(sed -n 's/^MAIL_TO=//p' /etc/held-package-updates.conf 2>/dev/null | head -1)
         echo -e "  Update notice mail: ${GREEN}[to ${HELD_MAIL:-?}]${NC}"
+        j_set update_notice_mail configured:=true to="$HELD_MAIL" status=ok
     else
         echo -e "  Update notice mail: ${RED}[NOT CONFIGURED - you will not be told when an update is waiting]${NC}"
+        j_set update_notice_mail configured:=false status=critical message="you will not be told when an update is waiting"
     fi
 fi
 
@@ -388,14 +680,20 @@ echo "Service status"
 echo "==========================================="
 echo -n "UFW Firewall "
 ufw status | grep -q "^Status: active" && echo -e "${GREEN}[ACTIVE]${NC}" || echo -e "${RED}[INACTIVE]${NC}"
+if ufw status 2>/dev/null | grep -q "^Status: active"; then j_set firewall name=UFW active:=true status=ok
+else j_set firewall name=UFW active:=false status=critical message="UFW is not active"; fi
 check_service_status "nginx" "NGINX Web Server"
 # Coraza WAF module: only reported if it was built by utils/install_coraza_nginx.sh
 echo -n "Coraza WAF module "
 if [[ ! -f /var/lib/coraza-nginx/build.stamp ]]; then
     echo -e "${GREY}[NOT INSTALLED]${NC}"
+    j_set coraza_waf state=not_installed status=info
 elif /usr/local/sbin/install_coraza_nginx.sh check >/dev/null 2>&1; then
-    echo -e "${GREEN}[OK]${NC} mode: $(grep -oP '^SecRuleEngine \K\S+' /etc/nginx/coraza/coraza.conf 2>/dev/null || echo unknown)"
+    CORAZA_MODE=$(grep -oP '^SecRuleEngine \K\S+' /etc/nginx/coraza/coraza.conf 2>/dev/null)
+    echo -e "${GREEN}[OK]${NC} mode: ${CORAZA_MODE:-unknown}"
+    j_set coraza_waf state=ok mode="$CORAZA_MODE" status=ok
 else
+    j_set coraza_waf state=mismatch_or_broken status=critical message="run: sudo /usr/local/sbin/install_coraza_nginx.sh"
     echo -e "${RED}[MISMATCH OR BROKEN]${NC} - run: sudo /usr/local/sbin/install_coraza_nginx.sh"
 fi
 check_service_status "valkey-server" "Valkey Server"
@@ -437,6 +735,12 @@ pkg_age() {   # pkg_age "YYYY-MM-DD HH:MM:SS" -> " (Nd ago)", empty if the date 
     s=$(date -d "$1" +%s 2>/dev/null) || return 0
     echo " ($(( (NOW_S - s) / 86400 ))d ago)"
 }
+j_version() {   # j_version "Label" service package version "YYYY-MM-DD HH:MM:SS"|"" - age as in pkg_age
+    [[ "$JSON" == "y" ]] || return 0
+    local t age=""
+    t=$(date -d "$5" +%s 2>/dev/null) && [[ -n "$5" ]] && age=$(( (NOW_S - t) / 86400 ))
+    j_add service_versions name="$1" unit="$2" package="$3" version="$4" updated_at="$([[ -n "$5" ]] && j_time "$5")" age_days:="$age"
+}
 pkg_update_line() {   # pkg_update_line "Label" service pkg [pkg...] - first installed package is shown
     local label="$1" service="$2" p pkg="" ver when
     shift 2
@@ -446,10 +750,12 @@ pkg_update_line() {   # pkg_update_line "Label" service pkg [pkg...] - first ins
     done
     if [[ -z "$pkg" ]]; then
         printf "  %-24s %s\n" "$label" "$(echo -e "${GREY}[no package found: $*]${NC}")"
+        j_version "$label" "$service" "" "" ""
         return 0
     fi
     ver=$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null)
     when=$(awk -v p="$pkg" -v v="$ver" '$3 == p && $4 == v {d = $1 " " $2} END {print d}' <<<"$DPKG_INSTALLED")
+    j_version "$label" "$service" "$pkg" "$ver" "$when"
     if [[ -n "$when" ]]; then
         printf "  %-24s %-44s %s\n" "$label" "$pkg $ver" "$when$(pkg_age "$when")"
     else
@@ -461,11 +767,13 @@ bin_update_line() {   # bin_update_line "Label" service /path/to/binary - for se
     systemctl list-unit-files "${service}.service" 2>/dev/null | grep -q "${service}.service" || return 0
     if [[ ! -x "$bin" ]]; then
         printf "  %-24s %s\n" "$label" "$(echo -e "${GREY}[$bin not found]${NC}")"
+        j_version "$label" "$service" "" "" ""
         return 0
     fi
     ver=$("$bin" --version 2>/dev/null | grep -oP '\d+\.\d+\.\d+\S*' | head -1)
     when=$(date -r "$bin" '+%Y-%m-%d %H:%M:%S')   # 'install' sets the time the binary was copied in
     printf "  %-24s %-44s %s\n" "$label" "$(basename "$bin") ${ver:-unknown} (binary)" "$when$(pkg_age "$when")"
+    j_version "$label" "$service" "$(basename "$bin")" "$ver" "$when"
 }
 PG_PKGS=$(dpkg-query -W -f='${Package}\n' 'postgresql-[0-9]*' 2>/dev/null | grep -E '^postgresql-[0-9]+$' | sort -V -r)
 pkg_update_line "OpenSSH Server"        "ssh"                 openssh-server
@@ -500,6 +808,14 @@ echo "==========================================="
 if command -v aa-status &>/dev/null; then
     if aa-status --enabled 2>/dev/null; then
         aa-status 2>/dev/null | grep -E "profiles are in enforce|profiles are in complain|processes are unconfined"
+        if [[ "$JSON" == "y" ]]; then
+            J_OUT=$(aa-status 2>/dev/null)
+            j_set apparmor state=enabled status=ok \
+                  profiles_enforce:="$(awk '/profiles are in enforce mode/ {print $1; exit}' <<<"$J_OUT")" \
+                  profiles_complain:="$(awk '/profiles are in complain mode/ {print $1; exit}' <<<"$J_OUT")" \
+                  processes_unconfined:="$(awk '/processes are unconfined/ {print $1; exit}' <<<"$J_OUT")"
+            j_list apparmor/services
+        fi
         echo ""
         echo "Per-service profile status:"
 
@@ -514,6 +830,7 @@ if command -v aa-status &>/dev/null; then
             aa_out=$(aa-status 2>/dev/null)
             if ! echo "$aa_out" | grep -qF "$profile"; then
                 echo -e "  $label: ${RED}[NO PROFILE]${NC}"
+                j_add apparmor/services name="$label" unit="$service" mode=no_profile status=critical message="no AppArmor profile"
                 return
             fi
             # Extract section headings and profile names, check which section our profile falls under
@@ -527,9 +844,12 @@ if command -v aa-status &>/dev/null; then
                 index($0, prof) && mode != "" { print mode; exit }
             ')
             case "$section" in
-                enforce)    echo -e "  $label: ${GREEN}[ENFORCE]${NC}" ;;
-                complain)   echo -e "  $label: ${YELLOW}[COMPLAIN]${NC}" ;;
-                *)          echo -e "  $label: ${YELLOW}[UNCONFINED]${NC}" ;;
+                enforce)    echo -e "  $label: ${GREEN}[ENFORCE]${NC}"
+                            j_add apparmor/services name="$label" unit="$service" mode=enforce status=ok ;;
+                complain)   echo -e "  $label: ${YELLOW}[COMPLAIN]${NC}"
+                            j_add apparmor/services name="$label" unit="$service" mode=complain status=warning message="profile only logs (complain mode)" ;;
+                *)          echo -e "  $label: ${YELLOW}[UNCONFINED]${NC}"
+                            j_add apparmor/services name="$label" unit="$service" mode=unconfined status=warning message="not confined by its profile" ;;
             esac
         }
 
@@ -551,9 +871,11 @@ if command -v aa-status &>/dev/null; then
         check_apparmor "SSH"            "sshd"               "ssh"
     else
         echo -e "AppArmor: ${RED}[DISABLED]${NC}"
+        j_set apparmor state=disabled status=critical message="AppArmor is disabled"
     fi
 else
     echo -e "AppArmor: ${RED}[NOT INSTALLED]${NC}"
+    j_set apparmor state=not_installed status=critical message="AppArmor is not installed"
 fi
 
 echo ""
@@ -566,8 +888,14 @@ if [[ -n "$(sudo ipset list -n 2>/dev/null | grep ufw-blocklist-ipsum)" ]]; then
     UPDATED=$(grep "finished updating ufw-blocklist-ipsum" /var/log/syslog 2>/dev/null | tail -1 | awk '{print $1}')
     echo -e "  Blocked IPs  : ${COUNT:-unknown}"
     echo -e "  Last updated : ${UPDATED:-unknown}"
+    if [[ "$COUNT" =~ ^[0-9]+$ ]]; then
+        j_set ip_blocklist active:=true entries:="$COUNT" last_updated="$UPDATED" status=ok
+    else
+        j_set ip_blocklist active:=true entries:= last_updated="$UPDATED" status=unknown message="could not read the number of entries"
+    fi
 else
     echo -e "  ${RED}[NOT ACTIVE]${NC}"
+    j_set ip_blocklist active:=false status=critical message="the IP blocklist is not active"
 fi
 
 echo ""
@@ -575,21 +903,34 @@ echo "Fail2Ban"
 echo "==========================================="
 if ! command -v fail2ban-client &>/dev/null; then
     echo -e "  Fail2Ban: ${GREY}[NOT INSTALLED]${NC}"
+    j_set fail2ban state=not_installed status=info
 elif ! systemctl is-active --quiet fail2ban 2>/dev/null; then
     echo -e "  Fail2Ban: ${RED}[NOT RUNNING]${NC}"
+    j_set fail2ban state=not_running status=critical message="Fail2Ban is not running"
 else
     F2B_JAILS=$(fail2ban-client status 2>/dev/null | awk -F'Jail list:' '/Jail list:/ {gsub(/[ \t]/,"",$2); gsub(",", " ", $2); print $2}')
     if [[ -z "$F2B_JAILS" ]]; then
         echo -e "  No active jails -> ${YELLOW}[WARNING]${NC}"
+        j_set fail2ban state=running status=warning message="no active jails"
+        j_list fail2ban/jails
     else
+        j_set fail2ban state=running status=ok
         for JAIL in $F2B_JAILS; do
             JSTAT=$(fail2ban-client status "$JAIL" 2>/dev/null)
             CUR_BANNED=$(echo "$JSTAT" | awk -F':' '/Currently banned/ {gsub(/[ \t]/,"",$2); print $2}')
             TOT_BANNED=$(echo "$JSTAT" | awk -F':' '/Total banned/ {gsub(/[ \t]/,"",$2); print $2}')
             CUR_FAILED=$(echo "$JSTAT" | awk -F':' '/Currently failed/ {gsub(/[ \t]/,"",$2); print $2}')
             echo "  Jail $JAIL: currently banned ${CUR_BANNED:-?}, total banned ${TOT_BANNED:-?}, currently failed ${CUR_FAILED:-?}"
+            # not split on ":" (IPv6 addresses contain it)
+            BANNED_IPS=$(sed -n 's/.*Banned IP list:[[:space:]]*//p' <<<"$JSTAT")
             if [[ "${CUR_BANNED:-0}" =~ ^[0-9]+$ && "${CUR_BANNED:-0}" -gt 0 ]]; then
-                echo "    Banned IPs: $(echo "$JSTAT" | awk -F':' '/Banned IP list/ {gsub(/^[ \t]+/,"",$2); print $2}')"
+                echo "    Banned IPs: $BANNED_IPS"
+            fi
+            if [[ "$JSON" == "y" ]]; then
+                read -ra J_LINES <<<"$BANNED_IPS"
+                J_IDX=${J_N[fail2ban/jails]:-0}
+                j_add fail2ban/jails name="$JAIL" currently_banned:="$CUR_BANNED" total_banned:="$TOT_BANNED" currently_failed:="$CUR_FAILED"
+                j_list "fail2ban/jails/$J_IDX/banned_ips" "${J_LINES[@]}"
             fi
         done
     fi
@@ -600,42 +941,55 @@ echo "AIDE file integrity"
 echo "==========================================="
 if ! command -v aide &>/dev/null; then
     echo -e "  AIDE: ${GREY}[NOT INSTALLED]${NC}"
+    j_set aide installed:=false status=info
 else
+    j_set aide installed:=true
     AIDE_DB=""
     for f in /var/lib/aide/aide.db /var/lib/aide/aide.db.gz; do
         [[ -f "$f" ]] && AIDE_DB="$f" && break
     done
     if [[ -z "$AIDE_DB" ]]; then
         echo -e "  Database: ${RED}[MISSING]${NC} (run: sudo aideinit)"
+        j_set aide/database path= status=critical message="database is missing (run: sudo aideinit)"
     else
         echo "  Database     : $AIDE_DB (built $(date -r "$AIDE_DB" '+%Y-%m-%d %H:%M'))"
+        j_set aide/database path="$AIDE_DB" built_at="$(date -r "$AIDE_DB" +%Y-%m-%dT%H:%M:%S%:z)" status=ok
     fi
     if [[ -x /etc/cron.daily/aide-check ]]; then
         echo -e "  Daily check  : ${GREEN}[SCHEDULED]${NC}"
+        j_set aide/daily_check scheduled:=true status=ok
     else
         echo -e "  Daily check  : ${YELLOW}[NO CRON JOB]${NC}"
+        j_set aide/daily_check scheduled:=false status=warning message="no daily cron job"
     fi
     AIDE_LOG=/var/log/aide/aide-check.log
     if [[ -s "$AIDE_LOG" ]]; then
         AIDE_AGE_DAYS=$(( ( $(date +%s) - $(stat -c %Y "$AIDE_LOG") ) / 86400 ))
         echo "  Last check   : $(date -r "$AIDE_LOG" '+%Y-%m-%d %H:%M') (${AIDE_AGE_DAYS}d ago)"
+        j_set aide/last_check checked_at="$(date -r "$AIDE_LOG" +%Y-%m-%dT%H:%M:%S%:z)" age_days:="$AIDE_AGE_DAYS" log="$AIDE_LOG" status=ok
         if [ "$AIDE_AGE_DAYS" -gt 2 ]; then
             echo -e "    -> ${YELLOW}[STALE]${NC} the daily check has not run recently"
+            j_set aide/last_check status=warning message="the daily check has not run recently"
         fi
         if grep -q "found differences between database and filesystem" "$AIDE_LOG"; then
             AIDE_ADDED=$(awk -F: '/^ *Added entries/   {gsub(/[ \t]/,"",$2); print $2}' "$AIDE_LOG" | head -1)
             AIDE_REMOVED=$(awk -F: '/^ *Removed entries/ {gsub(/[ \t]/,"",$2); print $2}' "$AIDE_LOG" | head -1)
             AIDE_CHANGED=$(awk -F: '/^ *Changed entries/ {gsub(/[ \t]/,"",$2); print $2}' "$AIDE_LOG" | head -1)
             echo -e "  Result       : ${YELLOW}[DIFFERENCES FOUND]${NC} added ${AIDE_ADDED:-?}, removed ${AIDE_REMOVED:-?}, changed ${AIDE_CHANGED:-?}"
+            j_set aide/result result=differences_found added:="$AIDE_ADDED" removed:="$AIDE_REMOVED" changed:="$AIDE_CHANGED" \
+                  status=warning message="differences found: added ${AIDE_ADDED:-?}, removed ${AIDE_REMOVED:-?}, changed ${AIDE_CHANGED:-?}"
             echo "    Review: sudo less $AIDE_LOG"
             echo "    After confirming the changes are legitimate: sudo aide --update && sudo cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db"
         elif grep -q "looks okay" "$AIDE_LOG"; then
             echo -e "  Result       : ${GREEN}[NO CHANGES]${NC}"
+            j_set aide/result result=no_changes status=ok
         else
             echo -e "  Result       : ${RED}[CHECK FAILED / UNKNOWN]${NC} see $AIDE_LOG"
+            j_set aide/result result=failed_or_unknown status=critical message="check failed or gave no result, see $AIDE_LOG"
         fi
     else
         echo "  Last check   : no log yet (written by the daily job to $AIDE_LOG)"
+        j_set aide/last_check checked_at= log="$AIDE_LOG" status=unknown message="no log yet"
     fi
 fi
 
@@ -645,25 +999,64 @@ echo "==========================================="
 CERT_FILES=$(
     {
         ls /etc/letsencrypt/live/*/cert.pem 2>/dev/null
-        grep -rhE '^\s*ssl_certificate\s' /etc/nginx/ 2>/dev/null | awk '{gsub(";","",$2); print $2}'
+        # paths can be quoted (\047 = single quote) or relative to /etc/nginx
+        grep -rhE '^\s*ssl_certificate\s' /etc/nginx/ 2>/dev/null \
+            | awk '{gsub(/[;"\047]/, "", $2); if ($2 !~ /^(\/|\$|data:)/) $2 = "/etc/nginx/" $2; print $2}'
     } | sort -u
 )
-if [[ -z "$CERT_FILES" ]] || ! command -v openssl &>/dev/null; then
+cert_in_use() {   # cert_in_use PATH - returns 1 when only config that nginx does not load refers to it
+    local f
+    [[ "$1" == /etc/letsencrypt/live/* ]] && return 0
+    # -R follows the symlinks in sites-enabled. Not loaded: a site that is not enabled, a snippet that nothing includes
+    # (nginx ships snippets/snakeoil.conf, but its certificate only comes with the package ssl-cert)
+    while read -r f; do
+        case "$f" in
+            /etc/nginx/sites-available/*) ;;
+            /etc/nginx/snippets/*)
+                grep -RqE --exclude-dir=sites-available "^[^#]*include[[:space:]].*(${f##*/}|snippets/[^;]*[*])" /etc/nginx/ 2>/dev/null && return 0 ;;
+            *) return 0 ;;
+        esac
+    done < <(grep -RlF -- "${1#/etc/nginx/}" /etc/nginx/ 2>/dev/null)
+    return 1
+}
+if [[ -z "$CERT_FILES" ]]; then
     echo "  No certificates found (Let's Encrypt or nginx ssl_certificate)."
+elif ! command -v openssl &>/dev/null; then
+    echo -e "  ${RED}[NOT CHECKED]${NC} certificates found, but openssl is not installed"
+    j_add certificates name=openssl status=unknown message="certificates found, but openssl is not installed"
 else
     for CERT in $CERT_FILES; do
-        [[ -r "$CERT" ]] || continue
+        if [[ ! -r "$CERT" ]]; then
+            cert_in_use "$CERT" || continue
+            if [[ "$CERT" == *'$'* || "$CERT" == data:* ]]; then
+                echo -e "  $CERT: ${YELLOW}[NOT CHECKED]${NC} nginx variable, not a fixed file"
+                j_add certificates path="$CERT" status=unknown message="not checked: nginx variable, not a fixed file"
+                continue
+            fi
+            echo -e "  $CERT: ${RED}[FILE MISSING OR NOT READABLE]${NC}"
+            j_add certificates path="$CERT" status=unknown message="certificate file is missing or not readable"
+            continue
+        fi
         END=$(openssl x509 -enddate -noout -in "$CERT" 2>/dev/null | cut -d= -f2)
-        [[ -n "$END" ]] || continue
+        if [[ -z "$END" ]]; then
+            echo -e "  $CERT: ${RED}[NOT A VALID CERTIFICATE FILE]${NC}"
+            j_add certificates path="$CERT" status=unknown message="not a valid certificate file"
+            continue
+        fi
         DAYS=$(( ( $(date -d "$END" +%s) - $(date +%s) ) / 86400 ))
+        J_CERT=(path="$CERT" expires_at="$(j_time "$END")" days_left:="$DAYS")
         if [ "$DAYS" -lt 0 ]; then
             echo -e "  $CERT: ${RED}[EXPIRED $((-DAYS))d ago]${NC}"
+            j_add certificates "${J_CERT[@]}" status=critical message="expired $((-DAYS)) days ago"
         elif [ "$DAYS" -lt 14 ]; then
             echo -e "  $CERT: ${RED}[${DAYS}d left]${NC}"
+            j_add certificates "${J_CERT[@]}" status=critical message="expires in $DAYS days"
         elif [ "$DAYS" -lt 30 ]; then
             echo -e "  $CERT: ${YELLOW}[${DAYS}d left]${NC}"
+            j_add certificates "${J_CERT[@]}" status=warning message="expires in $DAYS days"
         else
             echo -e "  $CERT: ${GREEN}[${DAYS}d left]${NC}"
+            j_add certificates "${J_CERT[@]}" status=ok
         fi
     done
 fi
@@ -675,8 +1068,15 @@ DENIALS=$(grep "apparmor=\"DENIED\"" /var/log/syslog 2>/dev/null \
     | grep -v "ubuntu_pro\|who" \
     | tail -20)
 if [[ -n "$DENIALS" ]]; then
-    echo "$DENIALS" | grep -oP 'profile="\K[^"]*|operation="\K[^"]*|name="\K[^"]*' \
-        | paste - - - | sort | uniq -c | sort -rn
+    # One row per operation, profile and name; "?" when the log entry does not have one (e.g. capable has no name)
+    DENIAL_ROWS=$(awk 'function f(k) { return match($0, " " k "=\"[^\"]*\"") ? substr($0, RSTART + length(k) + 3, RLENGTH - length(k) - 4) : "?" }
+                       { n[f("operation") "\t" f("profile") "\t" f("name")]++ }
+                       END { for (i in n) printf "%7d %s\n", n[i], i }' <<<"$DENIALS" | sort -rn)
+    echo "$DENIAL_ROWS"
+    while read -r J_CNT J_ROW; do
+        IFS=$'\t' read -r J_OP J_PROF J_NAME <<<"$J_ROW"
+        j_add apparmor_denials count:="$J_CNT" profile="${J_PROF#\?}" operation="${J_OP#\?}" target="${J_NAME#\?}"
+    done <<<"$DENIAL_ROWS"
 else
     echo "  None"
 fi
@@ -684,14 +1084,16 @@ fi
 echo ""
 echo "Port usage"
 echo "==========================================="
-ufw_status() {
+ufw_status() {   # ufw_status PORT sets UFW_TEXT (coloured) and UFW_STATE (ufw_inactive, allowed, blocked, unknown)
     local port="$1"
     if ufw status | grep -q "^Status: inactive"; then
-        echo -e "${RED}[ALLOWED (UFW inactive)]${NC}"
+        UFW_TEXT="${RED}[ALLOWED (UFW inactive)]${NC}"; UFW_STATE=ufw_inactive
     elif ufw status | grep -qE "^${port}(/tcp)?\s+ALLOW"; then
-        echo -e "${RED}[ALLOWED]${NC}"
+        UFW_TEXT="${RED}[ALLOWED]${NC}"; UFW_STATE=allowed
     else
-        echo -e "${GREEN}[BLOCKED]${NC}"
+        UFW_TEXT="${RED}[UNKNOWN - no answer from ufw]${NC}"; UFW_STATE=unknown
+        # only a running ufw without a rule for the port means blocked
+        ufw status 2>/dev/null | grep -q "^Status: active" && { UFW_TEXT="${GREEN}[BLOCKED]${NC}"; UFW_STATE=blocked; }
     fi
 }
 
@@ -699,7 +1101,17 @@ check_port() {
     local service="$1"
     local port="$2"
     if systemctl is-active --quiet "$service" 2>/dev/null; then
-        echo -e "  $service ($port): $(ufw_status $port)"
+        ufw_status "$port"
+        echo -e "  $service ($port): $UFW_TEXT"
+        case "$UFW_STATE:$service:$port" in
+            unknown:*)      j_add ports name="$service ($port)" unit="$service" port:="$port" ufw=unknown status=unknown message="could not read the UFW status" ;;
+            blocked:*)      j_add ports name="$service ($port)" unit="$service" port:="$port" ufw=blocked status=ok ;;
+            ufw_inactive:*) j_add ports name="$service ($port)" unit="$service" port:="$port" ufw=inactive status=critical message="not protected: UFW is not active" ;;
+            # meant to be reachable from outside: web server, LiveKit ICE over TCP
+            allowed:nginx:80|allowed:nginx:443|allowed:livekit:7881)
+                            j_add ports name="$service ($port)" unit="$service" port:="$port" ufw=allowed status=info ;;
+            *)              j_add ports name="$service ($port)" unit="$service" port:="$port" ufw=allowed status=critical message="port $port is open in UFW" ;;
+        esac
     fi
 }
 
@@ -711,7 +1123,12 @@ check_port "postgresql"     "5432"
 check_port "valkey-server"  "6379"
 check_port "mosquitto"      "1883"
 check_port "postfix"        "25"
-if [[ -S /run/monit.sock ]]; then echo "  monit: /run/monit.sock (no port; root and group sudo only)"; else check_port "monit" "2812"; fi
+if [[ -S /run/monit.sock ]]; then
+    echo "  monit: /run/monit.sock (no port; root and group sudo only)"
+    j_add ports name="monit (socket)" unit=monit socket=/run/monit.sock status=ok
+else
+    check_port "monit" "2812"
+fi
 check_port "grafana-server" "3000"
 check_port "forgejo"        "$(grep -oP '(?<=HTTP_PORT\s=\s)\d+' /etc/forgejo/app.ini 2>/dev/null || echo 3000)"
 check_port "webmin"         "10000"
@@ -726,9 +1143,10 @@ echo ""
 echo "Smoke Tests"
 echo "==========================================="
 
-smoke_ok()   { echo -e "  ${GREEN}[V]${NC} $1"; }
-smoke_warn() { echo -e "  ${RED}[!]${NC} $1"; }
-smoke_skip() { echo "  [-] $1 (not installed)"; }
+# Texts are "name: result"
+smoke_ok()   { echo -e "  ${GREEN}[V]${NC} $1"; j_add smoke_tests name="${1%%: *}" status=ok message="${1#*: }"; }
+smoke_warn() { echo -e "  ${RED}[!]${NC} $1"; j_add smoke_tests name="${1%%: *}" status=critical message="${1#*: }"; }
+smoke_skip() { echo "  [-] $1 (not installed)"; j_add smoke_tests name="$1" status=info message="skipped: not installed or not running"; }
 
 smoke_http() {
     local label="$1" url="$2" expected="$3" extra_args="${4:-}"
@@ -877,6 +1295,7 @@ for wz_unit in wazuh-manager wazuh-indexer wazuh-dashboard; do
 done
 
 if [[ "$WAZUH_SERVER_PRESENT" == "y" ]]; then
+j_set wazuh installed:=true
 echo ""
 echo "Wazuh Server"
 echo "==========================================="
@@ -885,11 +1304,15 @@ wz() {   # wz ok|warn|bad "label" "message"
     local c
     case "$1" in ok) c="$GREEN" ;; warn) c="$YELLOW" ;; *) c="$RED" ;; esac
     echo -e "  $2: ${c}$3${NC}"
+    local m="${3#\[}" st=critical
+    case "$1" in ok) st=ok ;; warn) st=warning ;; esac
+    j_add wazuh/checks name="$2" status="$st" message="${m%\]}"
 }
 
 # Versions and upgrade protection (an unplanned apt upgrade of one component breaks the others)
 WZ_VER=$(/var/ossec/bin/wazuh-control info 2>/dev/null | sed -n 's/^WAZUH_VERSION="v\{0,1\}\(.*\)"$/\1/p' | head -1)
 echo "  Version: ${WZ_VER:-unknown}"
+j_set wazuh version="$WZ_VER"
 WZ_HELD=$(apt-mark showhold 2>/dev/null)
 for wz_pkg in wazuh-indexer wazuh-manager filebeat wazuh-dashboard; do
     dpkg -s "$wz_pkg" >/dev/null 2>&1 || continue
@@ -916,6 +1339,7 @@ WZ_XMX=$(sed -n 's/^-Xmx\([0-9]\+[mMgG]\)$/\1/p' /etc/wazuh-indexer/jvm.options 
 if [[ -n "$WZ_XMX" ]]; then
     case "${WZ_XMX: -1}" in g|G) WZ_HEAP_MB=$(( ${WZ_XMX%?} * 1024 )) ;; *) WZ_HEAP_MB=${WZ_XMX%?} ;; esac
     WZ_HEAP_PCT=$(( WZ_HEAP_MB * 100 / WZ_RAM_MB ))
+    j_set wazuh/metrics indexer_heap_mb:="$WZ_HEAP_MB" indexer_heap_percent_of_ram:="$WZ_HEAP_PCT"
     if (( WZ_HEAP_PCT > 55 )); then
         wz bad  "Indexer heap" "[${WZ_HEAP_MB} MB = ${WZ_HEAP_PCT}% of ${WZ_RAM_MB} MB RAM — above half of RAM]"
     elif (( WZ_HEAP_PCT < 25 )); then
@@ -929,6 +1353,7 @@ fi
 WZ_PID=$(systemctl show -p MainPID --value wazuh-indexer 2>/dev/null)
 if [[ -n "$WZ_PID" && "$WZ_PID" != "0" && -r "/proc/$WZ_PID/status" ]]; then
     WZ_SWAP_KB=$(awk '/^VmSwap:/ {print $2}' "/proc/$WZ_PID/status")
+    j_set wazuh/metrics indexer_swap_kb:="$WZ_SWAP_KB"
     if (( ${WZ_SWAP_KB:-0} > 262144 )); then
         wz warn "Indexer swap use" "[$(( WZ_SWAP_KB / 1024 )) MB swapped out — memory pressure]"
     else
@@ -936,10 +1361,12 @@ if [[ -n "$WZ_PID" && "$WZ_PID" != "0" && -r "/proc/$WZ_PID/status" ]]; then
     fi
 fi
 WZ_MAPS=$(sysctl -n vm.max_map_count 2>/dev/null || echo 0)
+j_set wazuh/metrics max_map_count:="$WZ_MAPS"
 if (( WZ_MAPS >= 262144 )); then wz ok "vm.max_map_count" "[$WZ_MAPS]"; else wz bad "vm.max_map_count" "[$WZ_MAPS — indexer needs >= 262144]"; fi
 
 # Circuit breaker trips in the last 24 hours (the failure that makes the dashboard say "internal server error")
 WZ_CB=$(journalctl -u wazuh-indexer -u wazuh-dashboard --since "24 hours ago" --no-pager -q 2>/dev/null | grep -c 'circuit_breaking_exception')
+j_set wazuh/metrics circuit_breaking_exceptions_24h:="$WZ_CB"
 if (( ${WZ_CB:-0} > 0 )); then
     wz bad "circuit_breaking_exception, last 24h" "[${WZ_CB} — indexer heap exhausted: raise heap/RAM or reduce shards]"
 else
@@ -987,6 +1414,11 @@ if [[ -x /var/ossec/bin/agent_control ]]; then
     WZ_A_ACTIVE=$(grep -c ', Active$' <<<"$WZ_AGENTS")
     WZ_A_DISC=$(grep -c ', Disconnected$' <<<"$WZ_AGENTS")
     WZ_A_NEVER=$(grep -c ', Never connected$' <<<"$WZ_AGENTS")
+    j_set wazuh/agents total:="$WZ_A_TOTAL" active:="$WZ_A_ACTIVE" disconnected:="$WZ_A_DISC" never_connected:="$WZ_A_NEVER"
+    if [[ "$JSON" == "y" ]]; then
+        mapfile -t J_LINES < <(grep -E ', (Disconnected|Never connected)$' <<<"$WZ_AGENTS" | sed 's/^[[:space:]]*//')
+        j_list wazuh/agents/not_connected "${J_LINES[@]}"
+    fi
     if (( WZ_A_TOTAL == 0 )); then
         wz warn "Agents" "[none enrolled]"
     elif (( WZ_A_DISC + WZ_A_NEVER > 0 )); then
@@ -1001,6 +1433,7 @@ fi
 WZ_ALERTS=/var/ossec/logs/alerts/alerts.json
 if [[ -f "$WZ_ALERTS" ]]; then
     WZ_AGE_MIN=$(( ( $(date +%s) - $(stat -c %Y "$WZ_ALERTS") ) / 60 ))
+    j_set wazuh/metrics last_alert_age_minutes:="$WZ_AGE_MIN"
     if (( WZ_AGE_MIN > 120 )); then wz warn "Last alert written" "[${WZ_AGE_MIN} min ago]"; else wz ok "Last alert written" "[${WZ_AGE_MIN} min ago]"; fi
 fi
 if command -v filebeat >/dev/null 2>&1 && systemctl is-active --quiet filebeat 2>/dev/null; then
@@ -1054,6 +1487,7 @@ if [[ -n "$WZ_USER" && -n "$WZ_PASS" ]]; then
         else
             WZ_ST=$(jq -r '.status' <<<"$WZ_H"); WZ_ACT=$(jq -r '.active_shards' <<<"$WZ_H")
             WZ_UNA=$(jq -r '.unassigned_shards' <<<"$WZ_H"); WZ_DN=$(jq -r '.number_of_data_nodes' <<<"$WZ_H")
+            j_set wazuh/cluster state="$WZ_ST" active_shards:="$WZ_ACT" unassigned_shards:="$WZ_UNA" data_nodes:="$WZ_DN"
             case "$WZ_ST" in
                 green)  wz ok   "Cluster health" "[green — ${WZ_ACT} active shards]" ;;
                 yellow) wz warn "Cluster health" "[yellow — ${WZ_UNA} unassigned shards (replicas on a single node are normal)]" ;;
@@ -1065,6 +1499,7 @@ if [[ -n "$WZ_USER" && -n "$WZ_PASS" ]]; then
                 | jq -r '[.transient, .persistent, .defaults] | map(select(. != null) | ."cluster.max_shards_per_node") | map(select(. != null)) | .[0] // empty' 2>/dev/null)
             if [[ "$WZ_LIMIT" =~ ^[0-9]+$ && "$WZ_DN" =~ ^[0-9]+$ && "$WZ_DN" -gt 0 ]]; then
                 WZ_MAX=$(( WZ_LIMIT * WZ_DN )); WZ_SH_PCT=$(( WZ_ACT * 100 / WZ_MAX ))
+                j_set wazuh/cluster shard_limit:="$WZ_MAX" shard_limit_used_percent:="$WZ_SH_PCT"
                 if   (( WZ_SH_PCT >= 90 )); then wz bad  "Shards vs limit" "[${WZ_ACT} of ${WZ_MAX} (${WZ_SH_PCT}%) — new indices will fail soon]"
                 elif (( WZ_SH_PCT >= 70 )); then wz warn "Shards vs limit" "[${WZ_ACT} of ${WZ_MAX} (${WZ_SH_PCT}%)]"
                 else                             wz ok   "Shards vs limit" "[${WZ_ACT} of ${WZ_MAX} (${WZ_SH_PCT}%)]"; fi
@@ -1075,12 +1510,14 @@ if [[ -n "$WZ_USER" && -n "$WZ_PASS" ]]; then
             # JVM heap and parent circuit breaker
             WZ_N=$(wz_api "/_nodes/stats/jvm,breaker?filter_path=nodes.*.jvm.mem.heap_used_percent,nodes.*.breakers.parent")
             WZ_HEAP_USED=$(jq -r '[.nodes[].jvm.mem.heap_used_percent] | max // empty' <<<"$WZ_N" 2>/dev/null)
+            j_set wazuh/cluster jvm_heap_used_percent:="$WZ_HEAP_USED"
             if [[ "$WZ_HEAP_USED" =~ ^[0-9]+$ ]]; then
                 if   (( WZ_HEAP_USED >= 85 )); then wz bad  "JVM heap in use" "[${WZ_HEAP_USED}%]"
                 elif (( WZ_HEAP_USED >= 75 )); then wz warn "JVM heap in use" "[${WZ_HEAP_USED}%]"
                 else                                wz ok   "JVM heap in use" "[${WZ_HEAP_USED}%]"; fi
             fi
             WZ_TRIPPED=$(jq -r '[.nodes[].breakers.parent.tripped] | add // empty' <<<"$WZ_N" 2>/dev/null)
+            j_set wazuh/cluster parent_breaker_trips:="$WZ_TRIPPED"
             if [[ "$WZ_TRIPPED" =~ ^[0-9]+$ ]]; then
                 if (( WZ_TRIPPED > 0 )); then wz warn "Parent breaker trips since start" "[${WZ_TRIPPED}]"; else wz ok "Parent breaker trips since start" "[0]"; fi
             fi
@@ -1095,6 +1532,8 @@ if [[ -n "$WZ_USER" && -n "$WZ_PASS" ]]; then
                 WZ_OLDEST_DAYS=$(( ( $(date +%s) - WZ_OLDEST_MS / 1000 ) / 86400 ))
                 WZ_AVG_SHARD_MB=$(( WZ_IDX_BYTES / WZ_IDX_PRI / 1048576 ))
                 echo "  Alert indices: ${WZ_IDX_N} (${WZ_IDX_PRI} primary shards, $(( WZ_IDX_BYTES / 1073741824 )) GB), oldest ${WZ_OLDEST_DAYS} days"
+                j_set wazuh/alert_indices count:="$WZ_IDX_N" primary_shards:="$WZ_IDX_PRI" size_bytes:="$WZ_IDX_BYTES" \
+                      oldest_days:="$WZ_OLDEST_DAYS" average_shard_mb:="$WZ_AVG_SHARD_MB" retention_days:="$WZ_RET"
                 if (( WZ_IDX_PRI > 300 && WZ_AVG_SHARD_MB < 1024 )); then
                     wz warn "Shard sizing" "[average shard ${WZ_AVG_SHARD_MB} MB — many tiny shards cost heap; use fewer shards per index]"
                 else
@@ -1112,6 +1551,7 @@ if [[ -n "$WZ_USER" && -n "$WZ_PASS" ]]; then
             fi
             WZ_TPL=$(wz_api "/_template/wazuh?filter_path=wazuh.settings.index.number_of_shards" | jq -r '.wazuh.settings.index.number_of_shards // empty' 2>/dev/null)
             [[ -n "$WZ_TPL" ]] && echo "  New alert indices get ${WZ_TPL} primary shard(s)"
+            j_set wazuh/cluster new_index_primary_shards:="$WZ_TPL"
         fi
         rm -f "$WZ_CFG"
     fi
@@ -1119,11 +1559,19 @@ fi
 
 # Indexer data disk (no credentials needed). OpenSearch stops allocating at 85%, goes read-only at 95%.
 WZ_DISK_PCT=$(df --output=pcent /var/lib/wazuh-indexer 2>/dev/null | tail -n1 | tr -dc '0-9')
+j_set wazuh/metrics indexer_disk_used_percent:="$WZ_DISK_PCT"
 if [[ -n "$WZ_DISK_PCT" ]]; then
     if   (( WZ_DISK_PCT >= 90 )); then wz bad  "Indexer data disk" "[${WZ_DISK_PCT}% full — allocation watermarks reached]"
     elif (( WZ_DISK_PCT >= 80 )); then wz warn "Indexer data disk" "[${WZ_DISK_PCT}% full]"
     else                               wz ok   "Indexer data disk" "[${WZ_DISK_PCT}% full]"; fi
 fi
+else
+j_set wazuh installed:=false
 fi
 
 echo ""
+
+if [[ "$JSON" == "y" ]]; then
+    j_print || exit 1
+fi
+exit 0

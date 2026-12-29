@@ -802,7 +802,10 @@ Run it any time (as root) to get a colour-coded status report covering:
 
 ```bash
 sudo ubuntu_health_check.sh
+sudo ubuntu_health_check.sh --json    # the same checks as one JSON document, e.g. for a dashboard
 ```
+
+`--json` needs `jq`, never prompts and never changes anything. The fields, the exit codes and how to feed a dashboard are in [howto/howto-healthscript.md](howto/howto-healthscript.md#json-output).
 
 ---
 

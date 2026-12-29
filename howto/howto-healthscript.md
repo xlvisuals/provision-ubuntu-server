@@ -74,6 +74,105 @@ It asks for the admin's password (then not again for 60 minutes).
 
 ---
 
+## JSON output
+
+```bash
+sudo ubuntu_health_check.sh --json
+```
+
+Runs the same checks and prints one JSON document on stdout instead of the text report, for a dashboard or another
+program. It needs `jq`. It never prompts and never changes anything (the swappiness question is skipped).
+
+**Exit code:** 0 = report printed, also when checks failed (read `.summary.status`); 1 = no report (not root, or it
+could not be built); 2 = unknown option; 3 = `jq` is missing. Stdout is a complete document or empty; errors go to stderr.
+
+**Start with `summary`:**
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-29T17:12:21+13:00",
+  "hostname": "web1",
+  "summary": {
+    "status": "critical",
+    "counts": { "critical": 1, "unknown": 0, "warning": 1, "ok": 72, "info": 20 },
+    "problems": [
+      { "section": "services", "name": "Postfix Mail Relay", "status": "critical", "message": "service failed" },
+      { "section": "certificates", "name": "/etc/letsencrypt/live/a.example/cert.pem", "status": "warning", "message": "expires in 19 days" }
+    ]
+  },
+  "disk": { "mount": "/", "total_bytes": 270553174016, "used_bytes": 13866819584, "available_bytes": 64312012800, "used_percent": 18 }
+}
+```
+
+**`status`** has the same meaning everywhere and follows the colour in the text report:
+
+| status | Text report | Meaning |
+|---|---|---|
+| `ok` | green | |
+| `info` | grey or plain | only a fact, e.g. not installed |
+| `warning` | yellow | |
+| `critical` | red | |
+| `unknown` | | could not be checked; never treat it as ok |
+
+`summary.status` is the worst one found: critical, unknown, warning, ok. One difference from the text: ports 80 and 443
+(nginx) and 7881 (LiveKit) are `info` when open in UFW, because they are meant to be reachable.
+
+**Sections**
+
+| Key | Content |
+|---|---|
+| `ssh_config[]` | `name`, `value` |
+| `swap`, `disk`, `memory`, `inodes`, `uptime`, `load` | numbers: bytes, percent, seconds |
+| `reboot` | `required`, `reasons[]`, `notes[]`, `running_kernel` |
+| `time`, `tx_offload` | `synchronised`, `timezone`; `tx_checksumming` |
+| `network_traffic` | `days[]`, `months[]` with `rx_bytes`, `tx_bytes` |
+| `kernel_modules[]` | `name`, `blocked` |
+| `failed_units` | `units[]` |
+| `recent_failed_ssh_logins[]` | `time`, `message` |
+| `password_expiry[]` | `name`, `sudo` (null for root), `state`, `password_expires`, `days_left`, `locks_on`, `account_expires` |
+| `egress_limits` | `mode`, `blocked_24h`, `limited_users[]`, `recent_blocked[]` |
+| `updates`, `excluded_packages`, `pinned_packages`, `update_notice_mail` | update counts, `packages[]` with `installed`, `candidate`, `update_available` |
+| `firewall`, `coraza_waf`, `services[]` | `state`: `running`, `stopped`, `failed`, `not_installed` |
+| `service_versions[]` | `package`, `version`, `updated_at`, `age_days` |
+| `apparmor`, `apparmor_denials[]` | profile `mode` per service; `count`, `profile`, `operation`, `target` |
+| `ip_blocklist`, `fail2ban` | `entries`; `jails[]` with counts and `banned_ips[]` |
+| `aide` | `database`, `daily_check`, `last_check`, `result` |
+| `certificates[]` | `path`, `expires_at`, `days_left` |
+| `ports[]`, `smoke_tests[]` | `ufw`: `allowed`, `blocked`, `inactive`, `unknown`; result in `message` |
+| `wazuh` | `installed`; on a Wazuh server also `metrics`, `checks[]`, `agents`, `cluster`, `alert_indices` |
+
+- `null` = the value could not be read or does not apply.
+- `certificates[]` with status `unknown`: the file is missing, not readable or not a certificate. A missing file is left
+  out when only a site that is not enabled, or a snippet that nothing includes, refers to it.
+- Fields that do not apply can be missing: `message` is only there when there is something to say.
+- `disk` and `memory` have no `status`, because the script has no limits for them: a full disk does not change
+  `summary.status`. Set the limits in the dashboard.
+
+**Examples**
+
+```bash
+sudo ubuntu_health_check.sh --json | jq -r .summary.status
+sudo ubuntu_health_check.sh --json | jq -r '.summary.problems[] | "\(.status)\t\(.section)\t\(.name)\t\(.message)"'
+sudo ubuntu_health_check.sh --json | jq '.services[] | select(.state == "running") | .name'
+```
+
+**Feeding a dashboard:** do not give the dashboard sudo rights. Let root write the report to a file that only the
+dashboard's group can read, for example every 15 minutes for Grafana:
+
+```bash
+sudo install -d -o root -g grafana -m 2750 /var/lib/server-health
+sudo tee /etc/cron.d/server-health > /dev/null << 'EOF'
+*/15 * * * * root cd /var/lib/server-health && umask 027 && /usr/local/sbin/ubuntu_health_check.sh --json > .new && mv .new health.json
+EOF
+```
+
+- If a run fails, the previous file stays: let the dashboard check the age of `generated_at`.
+- The report lists login accounts, password states, open ports and package versions. Keep it out of the web root.
+- Some texts come from outside, e.g. the user names in `recent_failed_ssh_logins`. Escape them before showing them as HTML.
+
+---
+
 ## Sudo and the password
 
 The script runs as root, so it lives root-owned in `/usr/local/sbin`, where only root can change it. It is not in
