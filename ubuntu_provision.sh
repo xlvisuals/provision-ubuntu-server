@@ -4262,12 +4262,13 @@ if [[ "$INSTALL_POSTFIX" =~ ^[Yy]$ ]]; then
     if [[ "$PROMPT_POSTFIX" == 'reinstall' ]]; then
         echo "  Uninstall postfix"
         wait_for_apt
-        apt-get purge -y postfix mailutils libsasl2-modules || true
+        apt-get purge -y postfix mailutils bsd-mailx libsasl2-modules || true
         rm -rf /etc/postfix || true
     fi
 
     wait_for_apt
-    if apt_install postfix mailutils libsasl2-modules; then
+    # bsd-mailx, not mailutils: its 'mail' writes -1100 instead of +1300 in the Date header (NZ summer time)
+    if apt_install postfix bsd-mailx libsasl2-modules; then
 
         # Postfix config is applied after installation alongside other services.
         # We just ensure the service is enabled here; section 36 restarts it
@@ -5462,13 +5463,6 @@ if [[ "$ANY_INSTALL_SET" =~ ^[Yy]$ ]]; then
 
         # Set mailname, otherwise outgoing mail will show the server hostname
         echo "$POSTFIX_DOMAIN" > /etc/mailname || true
-
-        # Set mail headers to UTC timestamps. In case system time is not UTC.
-        mkdir -p /etc/systemd/system/postfix.service.d
-        cat << EOF > /etc/systemd/system/postfix.service.d/timezone.conf
-[Service]
-Environment=TZ=UTC
-EOF
 
         # Write and secure SASL credentials, hash, then delete plaintext
         echo "[$POSTFIX_RELAY_HOST]:$POSTFIX_RELAY_PORT $POSTFIX_RELAY_USERNAME:$POSTFIX_RELAY_PASSWORD" > /etc/postfix/sasl_passwd || true
