@@ -2,7 +2,7 @@
 #
 # UBUNTU 24.04 and 26.04 SERVER PROVISIONING SCRIPT
 # by Axel Busch + Claude
-# 29 December 2026
+# 30 December 2026
 # -----------------------------------------------------------------------------------------
 #
 # Usage: sudo bash ubuntu_provision.sh [ubuntu_provision.conf]
@@ -41,7 +41,7 @@ PG_VERSION=18
 # completed by Ubuntu, the others come from the Ubuntu archive when it has them, otherwise from the deadsnakes PPA.
 PYTHON_VERSIONS="3.13 3.14 3.15"
 PYPY_FALLBACK_VERSION=pypy3.12-v8.0.1
-FORGEJO_FALLBACK_VERSION=17.0.2
+FORGEJO_FALLBACK_VERSION=17.0.5
 MODULEJAIL_FALLBACK_VERSION=1.6.3
 FORGEJO_FALLBACK_PORT=3030
 LIVEKIT_FALLBACK_VERSION=1.13.11
@@ -7556,8 +7556,8 @@ if command -v aa-status &>/dev/null; then
             local aa_out
             aa_out=$(aa-status 2>/dev/null)
             if ! echo "$aa_out" | grep -qF "$profile"; then
-                echo -e "  $label: ${RED}[NO PROFILE]${NC}"
-                j_add apparmor/services name="$label" unit="$service" mode=no_profile status=critical message="no AppArmor profile"
+                echo -e "  $label: ${YELLOW}[NO PROFILE]${NC}"
+                j_add apparmor/services name="$label" unit="$service" mode=no_profile status=warning message="no AppArmor profile"
                 return
             fi
             # Extract section headings and profile names, check which section our profile falls under

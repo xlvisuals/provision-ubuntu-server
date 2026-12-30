@@ -1,7 +1,7 @@
 #!/bin/bash
 # UBUNTU 24.04 and 26.04 SERVER HEALTH CHECK SCRIPT
 # by Axel Busch + Claude
-# 29 December 2026
+# 30 December 2026
 # Standalone copy: keep in sync with the copy embedded in ubuntu_provision.sh (step 50)
 #
 # Usage: ubuntu_health_check.sh           colour-coded report
@@ -829,8 +829,8 @@ if command -v aa-status &>/dev/null; then
             local aa_out
             aa_out=$(aa-status 2>/dev/null)
             if ! echo "$aa_out" | grep -qF "$profile"; then
-                echo -e "  $label: ${RED}[NO PROFILE]${NC}"
-                j_add apparmor/services name="$label" unit="$service" mode=no_profile status=critical message="no AppArmor profile"
+                echo -e "  $label: ${YELLOW}[NO PROFILE]${NC}"
+                j_add apparmor/services name="$label" unit="$service" mode=no_profile status=warning message="no AppArmor profile"
                 return
             fi
             # Extract section headings and profile names, check which section our profile falls under

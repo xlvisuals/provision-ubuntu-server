@@ -7,7 +7,7 @@
 #
 set -euo pipefail
 
-FORGEJO_FALLBACK_VERSION="17.0.0"
+FORGEJO_FALLBACK_VERSION="17.0.5"
 BACKUP_DIR="/var/backups/forgejo"
 FORGEJO_BIN="/usr/local/bin/forgejo"
 APP_INI="/etc/forgejo/app.ini"
