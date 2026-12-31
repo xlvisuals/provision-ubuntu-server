@@ -227,6 +227,7 @@ A timestamped log is written automatically to `/var/log/ubuntu_provision_<date>.
 |---|---|
 | Backup | Full config snapshot taken before prompting and again before applying changes, via `ubuntu_backup_config.sh` |
 | Timezone | Set to UTC |
+| Time synchronisation | chrony instead of `systemd-timesyncd`: it compares its time servers and ignores one that disagrees with the majority. `minsources 2`: the clock is never changed on the word of one server. See [Time synchronisation](#time-synchronisation). `CONFIGURE_TIME_SYNC` (default `y`, no question) |
 | LVM | Optionally resize LVM root volume to a target size or 100% of the volume group |
 | Swap | Creates a configurable swap file if none exists |
 | User | Creates a new sudo user or configures an existing one; sets up SSH key access |
@@ -244,7 +245,7 @@ A timestamped log is written automatically to `/var/log/ubuntu_provision_<date>.
 | AppArmor | Optionally enables AppArmor, enforces available profiles, and sets installed services without profiles to complain mode |
 | Ubuntu Pro | If not attached, disables Ubuntu Pro background services to reduce noise |
 | Outbound limits | Limits where service users (nginx, the web app user, the backup user, Forgejo, Grafana, databases, Postfix, Wazuh agent) may connect: a starting `/etc/egress-limits.conf` is written from what is installed, loaded with `egress-limits` (nftables), at boot and refreshed daily. Start in `log` mode, then `enforce`. Controlled by `CONFIGURE_EGRESS`, `EGRESS_MODE`; see [Outbound limits](#outbound-limits) |
-| CIS Level 1 Hardening | Applies CIS Level 1 server benchmark controls: password policy (complexity, max age, history, lockout), PAM hardening (`nullok` removal, `pam_faillock`), account inactivity lock, umask `027`, `su` restricted to wheel group, system account shell lockdown, cron/at access control, SSH drop-in (ciphers, MACs, KEX, banner, `HostbasedAuthentication no`), sudo logfile, core dump disabling, additional sysctl hardening (ASLR, syncookies, martian logging, ICMP redirect, IPv6), kernel module blacklist (cramfs, hfs, hfsplus, jffs2, udf, usb-storage), `/dev/shm` mount options, journald→rsyslog forwarding, NTP configuration, session timeout (`TMOUT=900`), file integrity monitoring (AIDE, or Wazuh FIM if Wazuh is installed), and Postfix loopback-only binding. Controlled by `CONFIGURE_CIS_HARDENING`. |
+| CIS Level 1 Hardening | Applies CIS Level 1 server benchmark controls: password policy (complexity, max age, history, lockout), PAM hardening (`nullok` removal, `pam_faillock`), account inactivity lock, umask `027`, `su` restricted to wheel group, system account shell lockdown, cron/at access control, SSH drop-in (ciphers, MACs, KEX, banner, `HostbasedAuthentication no`), sudo logfile, core dump disabling, additional sysctl hardening (ASLR, syncookies, martian logging, ICMP redirect, IPv6), kernel module blacklist (cramfs, hfs, hfsplus, jffs2, udf, usb-storage), `/dev/shm` mount options, journald→rsyslog forwarding, session timeout (`TMOUT=900`), file integrity monitoring (AIDE, or Wazuh FIM if Wazuh is installed), and Postfix loopback-only binding. Controlled by `CONFIGURE_CIS_HARDENING`. |
 
 ### Software Installed (optional)
 
@@ -436,6 +437,7 @@ CONFIGURE_MODULEJAIL=y
 CONFIGURE_CIS_HARDENING=y
 CONFIGURE_EGRESS=y
 EGRESS_MODE=log
+CONFIGURE_TIME_SYNC=y
 CREATE_HEALTHSCRIPT=y
 
 # Packages
@@ -809,6 +811,25 @@ sudo ubuntu_health_check.sh --json    # the same checks as one JSON document, e.
 
 ---
 
+## Time synchronisation
+
+Step 9c installs chrony where it is missing (24.04, and servers upgraded from it) and keeps Ubuntu's time servers:
+
+| | Sources | Authenticated (NTS) |
+|---|---|---|
+| 24.04 | up to 8, from two pools | no |
+| 26.04 | 5 | yes |
+
+- **Outbound ports:** UDP 123, and TCP 4460 for NTS. UFW allows both; a provider's firewall may not. The script never switches to unauthenticated time by itself: it prints a warning.
+- **Fewer than 3 sources configured** (your own `/etc/chrony`): `minsources 2` is not set, with a warning.
+- **Skipped** in containers (the host sets the clock) and where `ntpsec`, `ntp`, `openntpd` or `ntpd-rs` is installed.
+- **The health check** warns about timesyncd, fewer than 3 usable sources, and a source chrony rejects as wrong.
+
+A conf file for only this step, other time servers, serving time to a local network and troubleshooting:
+[howto/howto-time-servers.md](howto/howto-time-servers.md).
+
+---
+
 ## Outbound limits
 
 A compromised service — the web app, Grafana, Forgejo, a database — usually tries to download tools, open a shell to an outside machine, or send data out. `egress-limits` stops that for the service users: each may only connect to the hosts and ports listed for it in `/etc/egress-limits.conf`. The rules go into their own nftables table (`inet egress_limits`, separate from ufw, inbound rules untouched). They're loaded at boot before the network comes up, and refreshed daily because host names are looked up again.
@@ -825,6 +846,7 @@ grafana     db.internal           3306     # a data source on another host
 
 - **Always allowed:** loopback (local MySQL/PostgreSQL/Valkey, DNS through 127.0.0.53), the server's own addresses, and replies on connections made *to* the server, so web, SSH and mail keep answering.
 - **Everything else for a listed user** is rejected at once and logged as `egress-limits: … UID=<n>` (at most 10 lines a minute). In `log` mode it's only logged.
+- **Never list `_chrony` or `systemd-timesync`:** only TCP destinations can be allowed, so listing them blocks the time itself (UDP 123).
 - **Not limited:** users that aren't listed, e.g. root, `_apt` (updates), `systemd-timesync`/`_chrony`, `livekit` (media to clients), and `wazuh` on a Wazuh server.
 - **Host names** are resolved when the rules are built. If a lookup fails later, the last known addresses are kept; a name that never resolved allows nothing.
 
@@ -1056,8 +1078,8 @@ Enable with `CONFIGURE_CIS_HARDENING=y`. All controls are applied idempotently �
 | Kernel modules | `cramfs`, `freevxfs`, `hfs`, `hfsplus`, `jffs2`, `udf`, `usb-storage` blacklisted |
 | /dev/shm | Mounted with `nodev,nosuid,noexec` |
 | Journald | Forwarded to rsyslog |
-| NTP | Configured via `systemd-timesyncd` using Ubuntu pool servers |
-| Session timeout | `TMOUT=900` (15 minutes) set readonly in `/etc/profile.d/cis-timeout.conf` |
+| NTP | chrony, see [Time synchronisation](#time-synchronisation). Included in a targeted CIS run unless `CONFIGURE_TIME_SYNC=n` |
+| Session timeout | `TMOUT=900` (15 minutes) set readonly in `/etc/profile.d/cis-timeout.sh` |
 | File integrity | AIDE installed and initialised unless Wazuh is present (Wazuh FIM used instead) |
 | Postfix | `inet_interfaces = loopback-only` if Postfix is installed |
 | Password expiry alert | Monit check alerts at 30, 20, 10, and 5 days remaining (requires Monit and a sudo user) |

@@ -95,8 +95,8 @@ CMD_TIMEOUT=300
 LONG_TIMEOUT=3600
 # Public listeners that are expected on this stack (port/proto). Override with IR_EXPECTED_PORTS.
 EXPECTED_PUBLIC_PORTS="${IR_EXPECTED_PORTS:-22/tcp 80/tcp 443/tcp 443/udp 68/udp 7881/tcp 3478/udp}"
-# Outbound ports that are normal for this stack (web APIs, DNS, NTP, mail relay, Wazuh).
-NORMAL_OUT_PORTS="${IR_NORMAL_OUT_PORTS:-53 80 123 443 465 587 1514 1515}"
+# Outbound ports that are normal for this stack (web APIs, DNS, NTP, NTS key exchange 4460, mail relay, Wazuh).
+NORMAL_OUT_PORTS="${IR_NORMAL_OUT_PORTS:-53 80 123 443 465 587 1514 1515 4460}"
 
 # Shell one-liners that are typical for droppers, reverse shells and miners
 SUSP_RX='(curl|wget)[^#]*\|[[:space:]]*(ba|da|z)?sh|base64[[:space:]]+(-d|--decode)|/dev/tcp/|/dev/udp/|bash[[:space:]]+-i|nc(at)?[[:space:]]+[^|]*-[ec][[:space:]]|socat[[:space:]]|python[0-9.]*[[:space:]]+-c[[:space:]]|perl[[:space:]]+-e|/dev/shm/|mkfifo|xmrig|stratum\+tcp|chattr[[:space:]]+\+i'

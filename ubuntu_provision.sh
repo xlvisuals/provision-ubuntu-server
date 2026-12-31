@@ -2,7 +2,7 @@
 #
 # UBUNTU 24.04 and 26.04 SERVER PROVISIONING SCRIPT
 # by Axel Busch + Claude
-# 30 December 2026
+# 1 January 2027
 # -----------------------------------------------------------------------------------------
 #
 # Usage: sudo bash ubuntu_provision.sh [ubuntu_provision.conf]
@@ -28,7 +28,8 @@
 #   - System:   LVM resize, swap file, file limits, kernel tuning (sysctl)
 #   - Security: SSH hardening (key-only), UFW rules, sudo timeout/NOPASSWD,
 #               CIS Level 1 hardening (passwords, PAM, cron, umask, modules,
-#               AIDE/Wazuh FIM, core dumps, sysctl, NTP, session timeout)
+#               AIDE/Wazuh FIM, core dumps, sysctl, session timeout)
+#   - Time:     chrony (compares several time servers) instead of systemd-timesyncd
 #   - Timers:   Unattended-upgrades scheduled at prompted UTC hours
 #   - User:     Creates or configures a sudo user, sets up SSH key access
 
@@ -40,11 +41,11 @@ PG_VERSION=18
 # Python versions offered (one is installed). Add a new release here; the system Python of each Ubuntu release is
 # completed by Ubuntu, the others come from the Ubuntu archive when it has them, otherwise from the deadsnakes PPA.
 PYTHON_VERSIONS="3.13 3.14 3.15"
-PYPY_FALLBACK_VERSION=pypy3.12-v8.0.1
+PYPY_FALLBACK_VERSION=pypy3.12-v8.1.1
 FORGEJO_FALLBACK_VERSION=17.0.5
-MODULEJAIL_FALLBACK_VERSION=1.6.3
+MODULEJAIL_FALLBACK_VERSION=1.6.4
 FORGEJO_FALLBACK_PORT=3030
-LIVEKIT_FALLBACK_VERSION=1.13.11
+LIVEKIT_FALLBACK_VERSION=1.14.1
 
 
 ## Checks and Utilities
@@ -88,6 +89,10 @@ fi
 PYPY_PYVER=""
 [[ "${PYPY_FALLBACK_VERSION:-}" =~ ^pypy(3\.[0-9]+)-v[0-9]+(\.[0-9]+)+$ ]] && PYPY_PYVER="${BASH_REMATCH[1]}"
 
+# Time synchronisation (chrony, step 9c) is standard: not a question, done unless the conf file says n. A targeted run
+# (INSTALL_DEFAULT=n) leaves it alone like everything else, except with CIS hardening, which includes it.
+[[ -z "${CONFIGURE_TIME_SYNC:-}" && ( -z "${INSTALL_DEFAULT:-}" || "${CONFIGURE_CIS_HARDENING:-}" =~ ^[Yy]$ ) ]] && CONFIGURE_TIME_SYNC=y
+
 # If INSTALL_DEFAULT is set, apply INSTALL_DEFAULT to any INSTALL_ and CONFIGURE_ variable not explicitly set in conf
 if [[ -n "${INSTALL_DEFAULT:-}" ]]; then
     for var in \
@@ -102,7 +107,7 @@ if [[ -n "${INSTALL_DEFAULT:-}" ]]; then
     for var in CONFIGURE_LVM CONFIGURE_SWAP CONFIGURE_APPARMOR TUNE_SYSTEM \
                UNINSTALL_PACKAGES UPDATE_PACKAGES INSTALL_PACKAGES \
                DISABLE_TX_OFFLOAD CONFIGURE_MODULEJAIL CONFIGURE_CIS_HARDENING CONFIGURE_EGRESS \
-               CONFIGURE_UBUNTU_PRO; do
+               CONFIGURE_UBUNTU_PRO CONFIGURE_TIME_SYNC; do
         [[ -z "${!var:-}" ]] && printf -v "$var" "$INSTALL_DEFAULT"
     done
 fi
@@ -2482,6 +2487,7 @@ if [[ "$UBUNTU_PRO_ATTACHED" == "y" ]]; then
 elif [[ "$CONFIGURE_UBUNTU_PRO" =~ ^[Yy]$ ]]; then
   echo "  Token                      : [provided]"
 fi
+echo "Time sync with chrony?       : $CONFIGURE_TIME_SYNC"
 echo "Apply CIS Level 1 hardening? : $CONFIGURE_CIS_HARDENING"
 echo "Limit outbound connections?  : $CONFIGURE_EGRESS${EGRESS_MODE:+ (mode: $EGRESS_MODE)}"
 echo "Create and run Health Check? : $CREATE_HEALTHSCRIPT"
@@ -2875,6 +2881,82 @@ if [[ "$INSTALL_PACKAGES" =~ ^[Yy]$ || "$LYNIS_ALREADY_INSTALLED" == "y" ]]; the
     fi
 else
     echo "  Skipping Lynis (not requested and not currently installed)."
+fi
+
+echo ""
+echo "--- 9c. Time synchronisation (chrony) ---"
+# chrony compares its sources and ignores one that disagrees with the majority. systemd-timesyncd follows one server at
+# a time and never compares. Fresh 26.04 has chrony (with authenticated time, NTS); 24.04, and servers upgraded from it,
+# have timesyncd. Which one is there decides, not the Ubuntu version.
+CHRONY_CONF_FILES=(/etc/chrony/chrony.conf /etc/chrony/conf.d/*.conf /etc/chrony/sources.d/*.sources /run/chrony-dhcp/*.sources)
+# Number of time sources in the chrony config (a pool counts as its maxsources, 4 if not given)
+chrony_configured_sources() {
+    local f; local -a files=()
+    for f in "$@"; do [[ -f "$f" ]] && files+=("$f"); done
+    [[ ${#files[@]} -gt 0 ]] || { echo 0; return 0; }
+    awk '{ d = tolower($1) }
+         d == "server" || d == "peer" || d == "refclock" { n++ }
+         d == "pool" { m = 4; for (i = 3; i < NF; i++) if (tolower($i) == "maxsources") m = $(i + 1); n += m }
+         END { print n + 0 }' "${files[@]}"
+}
+OTHER_TIME_DAEMON=""
+for pkg in ntpsec ntp openntpd ntpd-rs; do
+    [[ "$(dpkg-query -W -f '${db:Status-Status}' "$pkg" 2>/dev/null || true)" == "installed" ]] && OTHER_TIME_DAEMON="$pkg"
+done
+if [[ ! "$CONFIGURE_TIME_SYNC" =~ ^[Yy]$ ]]; then
+    echo "  Skipping time synchronisation (CONFIGURE_TIME_SYNC=$CONFIGURE_TIME_SYNC)."
+elif systemd-detect-virt --container --quiet; then
+    echo "  Running in a container ($(systemd-detect-virt --container || true)): the host sets the clock. Nothing to do."
+elif [[ -n "$OTHER_TIME_DAEMON" ]]; then
+    echo "  [!] $OTHER_TIME_DAEMON is installed: left as it is. To use chrony: sudo apt install chrony (replaces it)"
+else
+    if ! command -v chronyd >/dev/null 2>&1; then
+        echo "  Installing chrony (replaces systemd-timesyncd)"
+        wait_for_apt
+        apt-get update || true      # step 8 skips it when only CONFIGURE_ options are selected
+        apt_install chrony || true
+    fi
+    if ! command -v chronyd >/dev/null 2>&1; then
+        echo "  [!] Warning: chrony is not installed - time synchronisation is unchanged"
+    else
+        # Never move the clock on the word of one server. Ubuntu's sources stay as they are. With fewer than 3 sources
+        # configured (someone's own config) this could stop the clock from being corrected at all: then only a warning.
+        CHRONY_DROPIN=/etc/chrony/conf.d/50-minsources.conf
+        CHRONY_SOURCES=$(chrony_configured_sources "${CHRONY_CONF_FILES[@]}")
+        if [[ "$CHRONY_SOURCES" -lt 3 ]]; then
+            echo "  [!] Warning: only $CHRONY_SOURCES time source(s) in /etc/chrony: a wrong server cannot be recognised."
+            echo "      Use at least 4 (in /etc/chrony/sources.d/), then run this step again. 'minsources 2' NOT set."
+            rm -f "$CHRONY_DROPIN"
+        else
+            mkdir -p /etc/chrony/conf.d
+            printf '%s\n' "# Written by ubuntu_provision.sh: at least two sources must agree before the clock is changed" \
+                "minsources 2" > "$CHRONY_DROPIN"
+            chmod 644 "$CHRONY_DROPIN"
+            CHRONY_PARSED=$(chronyd -p -f /etc/chrony/chrony.conf 2>&1) || CHRONY_PARSED=""
+            if grep -qx 'minsources 2' <<< "$CHRONY_PARSED"; then
+                echo "  [V] $CHRONY_SOURCES time sources configured; two must agree before the clock is changed"
+            else
+                rm -f "$CHRONY_DROPIN"
+                echo "  [!] Warning: chrony does not accept or read $CHRONY_DROPIN: removed. Check: sudo chronyd -p"
+            fi
+        fi
+        # Written by earlier versions of this script for timesyncd; nothing reads it any more
+        rm -f /etc/systemd/timesyncd.conf.d/cis.conf
+        rmdir /etc/systemd/timesyncd.conf.d 2>/dev/null || true
+        systemctl enable --quiet chrony.service || true
+        if systemctl restart chrony.service; then
+            echo "  Waiting for the first synchronisation (at most a minute) ..."
+            if chronyc waitsync 30 0 0 2 >/dev/null 2>&1; then
+                echo "  [V] Clock synchronised. Sources: $(chronyc -c -n sources 2>/dev/null | awk -F, '$2 ~ /^[*+-]$/ {u++} END {print u + 0 " usable of " NR}')"
+            else
+                echo "  [!] Warning: chrony has not synchronised. The provider's firewall must allow outbound UDP 123 and,"
+                echo "      for authenticated time (NTS, the default on 26.04), TCP 4460. Not switched to unauthenticated time."
+                echo "      Check: chronyc -n sources; chronyc -n authdata"
+            fi
+        else
+            echo "  [!] Warning: chrony failed to start: journalctl -u chrony"
+        fi
+    fi
 fi
 
 
@@ -3662,24 +3744,25 @@ ForwardToSyslog=yes
 EOF
     systemctl restart systemd-journald || true
 
-    echo ""
-    echo "  [CIS] Configuring NTP via systemd-timesyncd ..."
-    mkdir -p /etc/systemd/timesyncd.conf.d
-    cat <<'EOF' > /etc/systemd/timesyncd.conf.d/cis.conf
-[Time]
-NTP=0.ubuntu.pool.ntp.org 1.ubuntu.pool.ntp.org 2.ubuntu.pool.ntp.org 3.ubuntu.pool.ntp.org
-FallbackNTP=ntp.ubuntu.com
-EOF
-    systemctl restart systemd-timesyncd || true
+    if [[ ! "$CONFIGURE_TIME_SYNC" =~ ^[Yy]$ ]]; then
+        echo ""
+        echo "  [CIS] [!] Time synchronisation was skipped (CONFIGURE_TIME_SYNC=$CONFIGURE_TIME_SYNC): check it yourself"
+    fi
 
     echo ""
     echo "  [CIS] Setting interactive session timeout (TMOUT=900) ..."
-    cat <<'EOF' > /etc/profile.d/cis-timeout.conf
+    # /etc/profile only reads *.sh. Earlier versions wrote cis-timeout.conf, which was never read.
+    rm -f /etc/profile.d/cis-timeout.conf
+    cat <<'EOF' > /etc/profile.d/cis-timeout.sh
 # CIS Level 1 - Auto-logout idle interactive sessions after 15 minutes
-TMOUT=900
-readonly TMOUT
-export TMOUT
+# (not again where it is already read-only: that would print an error)
+if (unset TMOUT) 2>/dev/null; then
+    TMOUT=900
+    readonly TMOUT
+    export TMOUT
+fi
 EOF
+    chmod 644 /etc/profile.d/cis-timeout.sh
 
     echo ""
     echo "  [CIS] File integrity monitoring (AIDE) ..."
@@ -7077,13 +7160,40 @@ fi
 echo ""
 echo "Time synchronisation"
 echo "==========================================="
-if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]; then
-    echo -e "Clock synchronised -> ${GREEN}[OK]${NC}"
-    j_set time synchronised:=true status=ok
-else
-    echo -e "Clock NOT synchronised -> ${RED}[WARNING]${NC}"
-    j_set time synchronised:=false status=critical message="clock is not synchronised"
+# "Synchronised" also holds for a clock that follows a wrong server. chrony compares its sources, so ask it for the ones
+# it rejects (x) and how many are usable (* + -). systemd-timesyncd follows one server and cannot tell.
+TS_DAEMON=none TS_USABLE="" TS_REJECTED="" TS_STATUS=ok TS_MSG="" TS_SOURCES=""
+if systemctl is-active --quiet chrony.service 2>/dev/null; then TS_DAEMON=chrony
+elif systemctl is-active --quiet systemd-timesyncd.service 2>/dev/null; then TS_DAEMON=systemd-timesyncd
+elif systemd-detect-virt --container --quiet 2>/dev/null; then TS_DAEMON=host
 fi
+if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]; then
+    TS_SYNCED=true
+    echo -e "Clock synchronised -> ${GREEN}[OK]${NC}"
+else
+    TS_SYNCED=false TS_STATUS=critical TS_MSG="clock is not synchronised"
+    echo -e "Clock NOT synchronised -> ${RED}[WARNING]${NC}"
+fi
+ts_warn() {      # ts_warn STATUS MESSAGE: print it; a clock that is not synchronised stays the main problem
+    echo -e "$2 -> ${YELLOW}[WARNING]${NC}"
+    [[ "$TS_STATUS" == "critical" ]] || TS_STATUS="$1"
+    TS_MSG="${TS_MSG:+$TS_MSG; }$2"
+}
+case "$TS_DAEMON" in
+    chrony)
+        if TS_SOURCES=$(chronyc -c -n sources 2>/dev/null) && [[ -n "$TS_SOURCES" ]]; then
+            read -r TS_USABLE TS_REJECTED < <(awk -F, '$2 ~ /^[*+-]$/ {u++} $2 == "x" {x++} END {print u + 0, x + 0}' <<< "$TS_SOURCES")
+            echo "Time sources (chrony): $TS_USABLE usable, $TS_REJECTED rejected"
+            [[ "$TS_USABLE" -ge 3 ]] || ts_warn warning "Only $TS_USABLE usable time source(s), 3 or more are needed to recognise a wrong one (chronyc -n sources)"
+            [[ "$TS_REJECTED" -eq 0 ]] || ts_warn warning "Rejected as wrong by chrony: $(awk -F, '$2 == "x" {print $3}' <<< "$TS_SOURCES" | paste -sd' ')"
+        else
+            ts_warn unknown "Time sources of chrony could not be read, or there are none (chronyc -n sources)"
+        fi ;;
+    systemd-timesyncd) ts_warn warning "systemd-timesyncd follows one server and cannot recognise a wrong one: use chrony" ;;
+    host) echo "Container: the host sets the clock" ;;
+    *) ts_warn warning "Neither chrony nor systemd-timesyncd is running" ;;
+esac
+j_set time synchronised:="$TS_SYNCED" daemon="$TS_DAEMON" sources_usable:="$TS_USABLE" sources_rejected:="$TS_REJECTED" status="$TS_STATUS" message="$TS_MSG"
 echo "Timezone: $(timedatectl show -p Timezone --value 2>/dev/null)"
 [[ "$JSON" == "y" ]] && j_set time timezone="$(timedatectl show -p Timezone --value 2>/dev/null)"
 

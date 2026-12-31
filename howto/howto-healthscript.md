@@ -125,7 +125,8 @@ could not be built); 2 = unknown option; 3 = `jq` is missing. Stdout is a comple
 | `ssh_config[]` | `name`, `value` |
 | `swap`, `disk`, `memory`, `inodes`, `uptime`, `load` | numbers: bytes, percent, seconds |
 | `reboot` | `required`, `reasons[]`, `notes[]`, `running_kernel` |
-| `time`, `tx_offload` | `synchronised`, `timezone`; `tx_checksumming` |
+| `time` | `synchronised`, `daemon` (`chrony`, `systemd-timesyncd`, `host`, `none`), `sources_usable`, `sources_rejected` (null without chrony), `timezone` |
+| `tx_offload` | `tx_checksumming` |
 | `network_traffic` | `days[]`, `months[]` with `rx_bytes`, `tx_bytes` |
 | `kernel_modules[]` | `name`, `blocked` |
 | `failed_units` | `units[]` |

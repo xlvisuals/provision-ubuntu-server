@@ -1,7 +1,7 @@
 #!/bin/bash
 # UBUNTU 24.04 and 26.04 SERVER HEALTH CHECK SCRIPT
 # by Axel Busch + Claude
-# 30 December 2026
+# 1 January 2027
 # Standalone copy: keep in sync with the copy embedded in ubuntu_provision.sh (step 50)
 #
 # Usage: ubuntu_health_check.sh           colour-coded report
@@ -350,13 +350,40 @@ fi
 echo ""
 echo "Time synchronisation"
 echo "==========================================="
-if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]; then
-    echo -e "Clock synchronised -> ${GREEN}[OK]${NC}"
-    j_set time synchronised:=true status=ok
-else
-    echo -e "Clock NOT synchronised -> ${RED}[WARNING]${NC}"
-    j_set time synchronised:=false status=critical message="clock is not synchronised"
+# "Synchronised" also holds for a clock that follows a wrong server. chrony compares its sources, so ask it for the ones
+# it rejects (x) and how many are usable (* + -). systemd-timesyncd follows one server and cannot tell.
+TS_DAEMON=none TS_USABLE="" TS_REJECTED="" TS_STATUS=ok TS_MSG="" TS_SOURCES=""
+if systemctl is-active --quiet chrony.service 2>/dev/null; then TS_DAEMON=chrony
+elif systemctl is-active --quiet systemd-timesyncd.service 2>/dev/null; then TS_DAEMON=systemd-timesyncd
+elif systemd-detect-virt --container --quiet 2>/dev/null; then TS_DAEMON=host
 fi
+if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = "yes" ]; then
+    TS_SYNCED=true
+    echo -e "Clock synchronised -> ${GREEN}[OK]${NC}"
+else
+    TS_SYNCED=false TS_STATUS=critical TS_MSG="clock is not synchronised"
+    echo -e "Clock NOT synchronised -> ${RED}[WARNING]${NC}"
+fi
+ts_warn() {      # ts_warn STATUS MESSAGE: print it; a clock that is not synchronised stays the main problem
+    echo -e "$2 -> ${YELLOW}[WARNING]${NC}"
+    [[ "$TS_STATUS" == "critical" ]] || TS_STATUS="$1"
+    TS_MSG="${TS_MSG:+$TS_MSG; }$2"
+}
+case "$TS_DAEMON" in
+    chrony)
+        if TS_SOURCES=$(chronyc -c -n sources 2>/dev/null) && [[ -n "$TS_SOURCES" ]]; then
+            read -r TS_USABLE TS_REJECTED < <(awk -F, '$2 ~ /^[*+-]$/ {u++} $2 == "x" {x++} END {print u + 0, x + 0}' <<< "$TS_SOURCES")
+            echo "Time sources (chrony): $TS_USABLE usable, $TS_REJECTED rejected"
+            [[ "$TS_USABLE" -ge 3 ]] || ts_warn warning "Only $TS_USABLE usable time source(s), 3 or more are needed to recognise a wrong one (chronyc -n sources)"
+            [[ "$TS_REJECTED" -eq 0 ]] || ts_warn warning "Rejected as wrong by chrony: $(awk -F, '$2 == "x" {print $3}' <<< "$TS_SOURCES" | paste -sd' ')"
+        else
+            ts_warn unknown "Time sources of chrony could not be read, or there are none (chronyc -n sources)"
+        fi ;;
+    systemd-timesyncd) ts_warn warning "systemd-timesyncd follows one server and cannot recognise a wrong one: use chrony" ;;
+    host) echo "Container: the host sets the clock" ;;
+    *) ts_warn warning "Neither chrony nor systemd-timesyncd is running" ;;
+esac
+j_set time synchronised:="$TS_SYNCED" daemon="$TS_DAEMON" sources_usable:="$TS_USABLE" sources_rejected:="$TS_REJECTED" status="$TS_STATUS" message="$TS_MSG"
 echo "Timezone: $(timedatectl show -p Timezone --value 2>/dev/null)"
 [[ "$JSON" == "y" ]] && j_set time timezone="$(timedatectl show -p Timezone --value 2>/dev/null)"
 

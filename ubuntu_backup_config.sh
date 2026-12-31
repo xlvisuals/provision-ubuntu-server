@@ -30,6 +30,7 @@ REQUIRED_PATHS=(
     "/etc/security/limits.d/xlvisuals.conf"
     "/etc/sysctl.d/99-xlvisuals.conf"
     "/etc/fail2ban/jail.local"
+    "/etc/chrony"
     "/etc/audit/rules.d/audit.rules"
     "/etc/ufw/after.init" "/etc/cron.daily/ufw-blocklist-ipsum" "/etc/ipsum.4.txt"
 )
