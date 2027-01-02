@@ -2,7 +2,7 @@
 #
 # UBUNTU 24.04 and 26.04 SERVER PROVISIONING SCRIPT
 # by Axel Busch + Claude
-# 1 January 2027
+# 3 January 2027
 # -----------------------------------------------------------------------------------------
 #
 # Usage: sudo bash ubuntu_provision.sh [ubuntu_provision.conf]
@@ -5612,6 +5612,15 @@ if [[ "$ANY_INSTALL_SET" =~ ^[Yy]$ ]]; then
         # Set strict permissions since monitrc contains credentials
         chmod 600 /etc/monit/monitrc
 
+        # Monit needs to be in group sudo to give its socket to that group: Ubuntu's unit takes CAP_CHOWN away from it.
+        # The reasoning is in the drop-in. It takes effect with the daemon-reload and restart below (a reload is not enough).
+        MONIT_DROPIN=etc/systemd/system/monit.service.d/socket-group.conf
+        if [[ -f "$CONFIG_DIR/$MONIT_DROPIN" ]]; then
+            install -D -m 644 -o root -g root "$CONFIG_DIR/$MONIT_DROPIN" "/$MONIT_DROPIN"
+        else
+            echo "  [!] $CONFIG_DIR/$MONIT_DROPIN not found - Monit cannot create its socket without it"
+        fi
+
         # The openssh-server check expects mode 600, as CIS hardening and the web app setup's install.sh make it
         [[ -f /etc/ssh/sshd_config ]] && chmod 600 /etc/ssh/sshd_config
 
@@ -5897,6 +5906,25 @@ if [[ "$ANY_INSTALL_SET" =~ ^[Yy]$ ]]; then
         echo "  Not selected, so not restarted: ${RESTART_KEPT[*]}"
         if [[ "$CONFIGURE_APPARMOR" =~ ^[Yy]$ ]]; then
             echo "  [!] AppArmor profiles only apply to these once they are restarted: sudo systemctl restart <service>"
+        fi
+    fi
+    # When Monit cannot set up its socket it only logs that and keeps running, and 'monit -t' does not notice: check it here.
+    # Only for our own 'set httpd' line; a server with another Monit setup is left alone.
+    if restart_wanted MONIT && [[ "$CFG_OK_MONIT" == "y" ]] \
+       && grep -qsE '^set httpd unixsocket /run/monit\.sock uid root gid sudo permission 0660( |$)' /etc/monit/monitrc; then
+        MONIT_SOCK=""
+        for _ in {1..10}; do
+            MONIT_SOCK=$(stat -c '%F %U:%G %a' /run/monit.sock 2>/dev/null || true)
+            [[ "$MONIT_SOCK" == "socket root:sudo 660" ]] && break
+            sleep 1
+        done
+        if [[ "$MONIT_SOCK" == "socket root:sudo 660" ]]; then
+            echo "  [V] Monit socket /run/monit.sock is there (root and group sudo only)"
+        else
+            echo "  [!] Monit socket /run/monit.sock: expected 'socket root:sudo 660', found '${MONIT_SOCK:-nothing}'"
+            echo "      Monit's web interface, 'monit status' and 'monit summary' do not work. Last HTTP message in its log:"
+            { grep -a 'HTTP server' /var/log/monit.log 2>/dev/null || true; } | tail -n 1 | sed 's/^/        /'
+            echo "      See howto/howto-monit.md, Troubleshoot"
         fi
     fi
     if [[ "$CFG_OK_MYSQL$CFG_OK_NGINX$CFG_OK_MONIT" != "yyy" ]]; then

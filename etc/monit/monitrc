@@ -35,6 +35,9 @@ set alert %%MONIT_ALERT_RECIPIENT%% not on { instance, action }
 # can open it, so no other user on this server (the web app, the daemons, ...) can reach it, let alone stop a service.
 # There is no password: the socket's permission is the access control. To open the page from your computer:
 #   ssh -L 12812:/run/monit.sock <admin>@<server>     then http://127.0.0.1:12812
+# Monit can only give the socket to group sudo because it is in that group itself, through the systemd drop-in
+# /etc/systemd/system/monit.service.d/socket-group.conf (the reasoning is there). Without it there is no socket at all.
+# So checks must start services with systemctl: what monit starts directly inherits the group and could open the socket.
 # monit requires at least one 'allow' line; with the socket, 'allow localhost' admits whoever can open the socket.
 set httpd unixsocket /run/monit.sock uid root gid sudo permission 0660 and
     allow localhost

@@ -156,8 +156,6 @@ Would you like to install Postfix (relay-only SMTP)? (y/n) : y
 Would you like to install Monit? (y/n) : y
   Send Monit alerts via Postfix? (y/n) : y
   Alert sender address : monit@example.com
-  Monit admin username : admin
-  Monit admin password : ********
   Alert recipient address : example@example.com
 Would you like to install Webmin? (y/n) : n
 Would you like to install Grafana? (y/n) : y
@@ -604,6 +602,7 @@ etc/
   monit/conf-available/password-expiry
   systemd/system/disable-offload.service
   systemd/system/valkey-server.service.d/override.conf
+  systemd/system/monit.service.d/socket-group.conf
 usr/
   local/bin/check-password-expiry.sh
 ```
@@ -659,6 +658,16 @@ A `pg_hba.conf` template is also required at `etc/postgresql/pg_hba.conf`.
 | `%%MONIT_ALERT_RECIPIENT%%` | Alert recipient address |
 
 `monitrc` is set to `chmod 600` since it can contain the mail password. The web interface has no password and no TCP port: it is the Unix socket `/run/monit.sock`, which only root and group sudo can open. From your computer: `ssh -L 12812:/run/monit.sock <admin>@<server>`, then http://127.0.0.1:12812.
+
+**Why Monit is in group sudo** (`etc/systemd/system/monit.service.d/socket-group.conf`): Ubuntu's `monit.service` takes the `CAP_CHOWN` capability away from Monit, so although it runs as root it can only give the socket to a group it belongs to. Without the drop-in, Monit logs `Could not change unix socket gid -- Operation not permitted` and keeps running without the web interface, `monit status` and `monit summary`.
+
+- **Little is added:** Monit already runs as root, and the unit's `NoNewPrivileges` keeps it, and anything it starts, from using `sudo`.
+- **The alternative is broader:** with `CAP_CHOWN` Monit could change the owner of every file it can write to.
+- **Access is unchanged:** root and group sudo only, who are full admins anyway. No network port, and no password to store.
+- **Rule for your own checks:** start services with `systemctl`. What Monit starts directly inherits the group and could open the socket; what systemd starts does not. Only short root-owned scripts (such as `reboot-required-check`) may be run directly.
+- **Limit:** the socket does not tell Monit which admin used it, so its log cannot name them. Give each admin their own login.
+
+Step 48 checks the socket after restarting Monit and warns when it is missing or has other permissions, because neither `monit -t` nor `systemctl status` shows this.
 
 ### Valkey (`etc/valkey/valkey.conf`)
 
